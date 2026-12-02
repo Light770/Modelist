@@ -1,4 +1,5 @@
-//! Relaxed trousers: pleated wide-leg and barrel-leg variants from one parametric draft.
+//! Relaxed trousers: pleated wide-leg, barrel-leg and tapered chino variants from one parametric
+//! draft (the chino follows the FreeSewing Charlie proportions, MIT; see `NOTICE`).
 //!
 //! Pieces: front leg (cut 2) with front pleats, back leg (cut 2) with a waist dart, and a
 //! half waistband (cut 2, folded) with a 35 mm underlap extension.
@@ -23,11 +24,14 @@ use std::collections::HashMap;
 
 pub const WIDE_ID: &str = "wide_pleat_trouser";
 pub const BARREL_ID: &str = "barrel_trouser";
+pub const CHINO_ID: &str = "tapered_chino";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegShape {
     Wide,
     Barrel,
+    /// Flat-front chino: no pleats, leg tapered from the hip to a narrow hem.
+    Tapered,
 }
 
 /// Style defaults per leg shape (single source for the variables and the build fallbacks).
@@ -54,6 +58,13 @@ pub fn shape_defaults(shape: LegShape) -> ShapeDefaults {
             leg_opening: 400.0,
             knee_bulge: 45.0,
             pleat_count: 1.0,
+            pleat_depth: 14.0,
+        },
+        LegShape::Tapered => ShapeDefaults {
+            hip_ease: 70.0,
+            leg_opening: 380.0,
+            knee_bulge: 0.0,
+            pleat_count: 0.0,
             pleat_depth: 14.0,
         },
     }
@@ -95,6 +106,7 @@ pub fn build(
     let code = match shape {
         LegShape::Wide => "WL",
         LegShape::Barrel => "BL",
+        LegShape::Tapered => "CH",
     };
     let d = shape_defaults(shape);
 

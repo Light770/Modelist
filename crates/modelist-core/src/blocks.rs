@@ -177,12 +177,14 @@ pub fn build_template_pieces_in(
                 ease,
                 seam_type,
                 auto_partner_notches,
+                fold,
                 ..
             } => {
                 if let Some(b) = stitching.bindings.iter_mut().find(|b| b.id == *binding_id) {
                     b.driver = *driver;
                     b.ease = *ease;
                     b.seam_type = *seam_type;
+                    b.fold = *fold;
                     b.auto_partner_notches = *auto_partner_notches;
                 }
             }
@@ -756,6 +758,7 @@ fn build_bodice_and_sleeve(
                 ease_min_mm: -2.0,
                 ease_max_mm: 2.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             },
             SeamBinding {
                 id: det_id("binding:side"),
@@ -784,6 +787,7 @@ fn build_bodice_and_sleeve(
                 ease_min_mm: -2.0,
                 ease_max_mm: 2.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             },
             SeamBinding {
                 id: det_id("binding:armhole_sleeve"),
@@ -828,6 +832,7 @@ fn build_bodice_and_sleeve(
                 ease_min_mm: 8.0,
                 ease_max_mm: 40.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             },
         ],
     };
@@ -1132,6 +1137,7 @@ fn build_aline_skirt(
             ease_min_mm: -2.0,
             ease_max_mm: 2.0,
             auto_partner_notches: true,
+            fold: Default::default(),
         }],
     };
 
@@ -1517,6 +1523,7 @@ fn build_trouser_block(
                 ease_min_mm: -2.0,
                 ease_max_mm: 2.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             },
             SeamBinding {
                 id: det_id("binding:trouser_inseam"),
@@ -1545,6 +1552,7 @@ fn build_trouser_block(
                 ease_min_mm: -10.0,
                 ease_max_mm: 3.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             },
         ],
     };

@@ -670,6 +670,7 @@ pub fn auto_detect_seam_bindings(
             ease_min_mm: -3.0,
             ease_max_mm: 3.0,
             auto_partner_notches: true,
+            fold: Default::default(),
         });
     }
 

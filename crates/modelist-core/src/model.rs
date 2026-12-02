@@ -633,6 +633,19 @@ pub enum SeamType {
     Gathered,
 }
 
+/// How the two sides of a seam sit in 3D once sewn.
+///
+/// `Flat` seams open out flat (the cloth continues across the seam). `Turned` seams fold the two
+/// pieces back onto each other: a facing turned to the inside, or a collar folded down over its
+/// stand. The 3D fit lays turned trims folded over and lets the seam hinge freely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeamFold {
+    #[default]
+    Flat,
+    Turned,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SeamPhysicsSpec {
     pub mass_mult: f32,
@@ -707,6 +720,8 @@ pub struct SeamBinding {
     pub driver: SeamDriver,
     #[serde(default)]
     pub seam_type: SeamType,
+    #[serde(default)]
+    pub fold: SeamFold,
     pub ease_min_mm: f64,
     pub ease_max_mm: f64,
     #[serde(default = "default_true")]
@@ -1565,6 +1580,8 @@ pub enum ParametricOp {
         ease: EaseSpec,
         seam_type: SeamType,
         auto_partner_notches: bool,
+        #[serde(default)]
+        fold: SeamFold,
     },
     AddSeamBinding {
         id: Uuid,

@@ -196,6 +196,26 @@ fn export_starter_svgs() {
 }
 
 #[test]
+fn svg_export_draws_darts_and_internal_lines() {
+    let svg_of = |tid: &str| {
+        let (pieces, stitching, _, _) = build(tid, "M");
+        let evals: Vec<_> = pieces
+            .iter()
+            .map(|p| evaluate_piece(p, &stitching.bindings, &pieces))
+            .collect();
+        let darts: usize = pieces.iter().map(|p| p.darts.len()).sum();
+        let lines: usize = pieces.iter().map(|p| p.internal_lines.len()).sum();
+        (crate::interop::export_svg_mm(tid, "M", &evals, &Default::default()), darts, lines)
+    };
+    let (svg, darts, _) = svg_of(skirts::PENCIL_ID);
+    assert!(darts >= 2);
+    assert_eq!(svg.matches("class=\"dart\"").count(), darts);
+    let (svg, _, lines) = svg_of(shirt::TEMPLATE_ID);
+    assert!(lines >= 2);
+    assert_eq!(svg.matches("class=\"internal-line\"").count(), lines);
+}
+
+#[test]
 fn starter_styles_cross_size_qa_all_ok() {
     for tid in style_ids() {
         let project = project_for(tid);
@@ -276,6 +296,7 @@ fn wide_trousers_meet_their_spec() {
     for (tid, shape) in [
         (wide_trouser::WIDE_ID, wide_trouser::LegShape::Wide),
         (wide_trouser::BARREL_ID, wide_trouser::LegShape::Barrel),
+        (wide_trouser::CHINO_ID, wide_trouser::LegShape::Tapered),
     ] {
         let m = BodyMeasurements::from_size_preset("M");
         let d = wide_trouser::shape_defaults(shape);
@@ -321,6 +342,9 @@ fn wide_trousers_meet_their_spec() {
             }
             wide_trouser::LegShape::Wide => {
                 assert!(knee > hem && knee < hem + 60.0, "{tid}: knee {knee:.0} vs hem {hem:.0}")
+            }
+            wide_trouser::LegShape::Tapered => {
+                assert!(knee > hem + 10.0, "{tid}: knee {knee:.0} vs hem {hem:.0}")
             }
         }
     }
@@ -447,4 +471,34 @@ fn a_relocated_garment_keeps_its_history_next_to_the_original() {
     let again = super::relocate_component(&p.components[0], "component:boxy_tee:7", &p.measurements);
     assert_eq!(again.ops[0].id(), super::relocate_component(&p.components[0], "component:boxy_tee:7", &p.measurements).ops[0].id());
     let _ = Point2::ZERO;
+}
+
+#[test]
+fn princess_jacket_meets_its_spec() {
+    let m = BodyMeasurements::from_size_preset("M");
+    let (pieces, stitching, vals, _) = build(jacket::TEMPLATE_ID, "M");
+    let ease_of = |label: &str| -> f64 {
+        let b = stitching.bindings.iter().find(|b| b.label == label).expect(label);
+        match b.ease {
+            EaseSpec::EaseMm { mm } => mm,
+            EaseSpec::Exact => 0.0,
+            _ => panic!("{label}: unexpected ease"),
+        }
+    };
+    // The princess edges are mirror images below the bust: what is eased in above it is small.
+    assert!(ease_of("Front Princess Seam").abs() < 8.0, "front princess ease");
+    assert!(ease_of("Back Princess Seam").abs() < 2.0, "back princess ease");
+    // The cap keeps its ease after the under cap is smoothed.
+    let cap = ease_of("Body Armhole [F+B] <-> Sleeve Cap [Under+Top]");
+    assert!((cap - vals["pj_cap_ease"]).abs() < 2.0, "cap ease {cap:.1}");
+    // Top and under sleeve together are the full sleeve: their hems make the opening.
+    let top = piece(&pieces, "Top Sleeve");
+    let under = piece(&pieces, "Under Sleeve");
+    let opening = edge_len(top, 0) + edge_len(under, 1) + edge_len(under, 2);
+    assert!((opening - vals["pj_sleeve_opening"]).abs() < 6.0, "opening {opening:.1}");
+    // Bust shaping widens the front only at the bust: with none, the princess edges match.
+    let flat_vars = with_overrides(jacket::TEMPLATE_ID, &[("pj_bust_shaping", 0.0)]);
+    let flat = build_with(jacket::TEMPLATE_ID, &m, &flat_vars);
+    let b = flat.1.bindings.iter().find(|b| b.label == "Front Princess Seam").unwrap();
+    assert!(matches!(b.ease, EaseSpec::EaseMm { mm } if mm.abs() < 3.0), "flat front princess");
 }

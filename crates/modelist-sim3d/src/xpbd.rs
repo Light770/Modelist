@@ -15,7 +15,8 @@
 //! Substep-based XPBD ("small steps"): one constraint pass per substep, 12 substeps per frame.
 
 use crate::arrange::{
-    close_darts_for_placement, place_panel, place_trim, ArrangeCtx, InnerShell, TrimAnchor,
+    close_darts_for_placement, is_center_label, place_panel, place_sleeve_framed, place_trim,
+    ArrangeCtx, InnerShell, TrimAnchor,
 };
 use crate::avatar::{AvatarBodyForm, AvatarMesh, AvatarPose, ParametricAvatar, Vec3};
 use crate::closures::{
@@ -32,7 +33,8 @@ use crate::sizing_map::{SizingBounds, SizingMap};
 use crate::vbd::{GrabState, VbdGpuMeta, VbdSolverState, VBD_SUBSTEPS};
 use modelist_core::curve::{edge_total_length, eval_edge_point, invert_edge_arc_length};
 use modelist_core::model::{
-    ArrangementZone, BodyMeasurements, EdgeRef, FabricSpec, PatternPiece, Point2, StitchingGraph,
+    ArrangementZone, BodyMeasurements, EdgeRef, FabricSpec, PatternPiece, Point2, SeamFold,
+    StitchingGraph,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -58,6 +60,8 @@ pub(crate) const MAX_SEPARATION: f32 = 0.0003;
 const WAIST_SLACK: f32 = 0.015;
 /// Clearance an outer garment layer is placed at around the inner layer's cloth, m.
 const LAYER_PLACE_GAP: f32 = 0.010;
+/// Gap a turned trim is laid at outside the piece it folds over, m.
+const TURN_GAP: f32 = 0.004;
 /// Air gap kept between two garment layers on top of their half thicknesses, m.
 const LAYER_AIR_GAP: f32 = 0.0022;
 /// Search radius for the cloth of another layer, m.
@@ -1696,6 +1700,8 @@ impl ClothSimSession {
         let mut shell = InnerShell { gap: LAYER_PLACE_GAP, ..Default::default() };
         let mut shell_layer: Option<u8> = None;
 
+        // Multi-part sleeves (top and under sleeve sewn to each other) are placed as one tube.
+        let sleeve_links = sleeve_part_links(pieces, stitching);
         for pi in order {
             let p = &pieces[pi];
             if !p.visible {
@@ -1748,11 +1754,24 @@ impl ClothSimSession {
                     pm.arrangement_zone
                 };
                 let start = positions.len();
-                let placed = if pm.darts_closed > 0 {
+                let framed = sleeve_group_frame(p, &pm, pieces, &sleeve_links, |q| {
+                    mesh_pattern_piece_with_stations(
+                        q,
+                        mirror_x,
+                        q.mirror_fold_edge.is_some(),
+                        spacing_mm,
+                        piece_sizing_map.get(&q.id),
+                        Some(&edge_stations),
+                    )
+                });
+                let center_x = side_panel_center_x(p, &pm, pieces, stitching);
+                let placed = if let Some((own, frame)) = framed {
+                    place_sleeve_framed(&avatar, &own, &frame, zone, &shell, true)
+                } else if pm.darts_closed > 0 {
                     let closed = close_darts_for_placement(&pm);
-                    place_panel(&avatar, &closed, p, zone, side as f32, spawn_pair, &ctx, &shell)
+                    place_panel(&avatar, &closed, p, zone, side as f32, spawn_pair, &ctx, &shell, center_x)
                 } else {
-                    place_panel(&avatar, &pm, p, zone, side as f32, spawn_pair, &ctx, &shell)
+                    place_panel(&avatar, &pm, p, zone, side as f32, spawn_pair, &ctx, &shell, center_x)
                 };
                 positions.extend(placed);
                 vert_layer.resize(positions.len(), layer);
@@ -1799,6 +1818,7 @@ impl ClothSimSession {
                 // Close the sleeve tube (back underarm <-> front underarm).
                 if matches!(zone, ArrangementZone::SleeveLeft | ArrangementZone::SleeveRight)
                     && p.seam_loop.edges.len() >= 5
+                    && !sleeve_links.iter().any(|l| l.0 == p.id || l.2 == p.id)
                 {
                     let e_bu = p.seam_loop.edges[1].id;
                     let e_fu = p.seam_loop.edges[4].id;
@@ -1907,7 +1927,10 @@ impl ClothSimSession {
 
         // Seam bindings (arc-length matched on the sewn length, so closed darts never bunch).
         let mut seen: HashSet<(usize, usize, usize, i32)> = HashSet::new();
+        // Vertices on turned seams: no bending across them, so the pieces fold back freely.
+        let mut turned_verts: HashSet<usize> = HashSet::new();
         for binding in &stitching.bindings {
+            let turned = binding.fold == SeamFold::Turned;
             let (spans_a, spans_b) = aligned_interface_spans(
                 &binding.interface_a.edges,
                 &binding.interface_b.edges,
@@ -1932,6 +1955,9 @@ impl ClothSimSession {
                 let mut local = Vec::new();
                 pair_chains_barycentric(&ca, &cb, &mut local);
                 for sc in local {
+                    if turned {
+                        turned_verts.extend([sc.a, sc.b0, sc.b1]);
+                    }
                     if seen.insert((sc.a, sc.b0, sc.b1, (sc.w * 1000.0).round() as i32)) {
                         sew.push(sc);
                     }
@@ -1955,73 +1981,113 @@ impl ClothSimSession {
             }
         }
 
-        // Trims: lay each one onto the seam it is sewn to.
+        // Trims: lay each one onto the seam it is sewn to. A trim sewn only to other trims (a
+        // collar on its stand) waits until those are placed, so trims are laid in passes.
         if !trims.is_empty() {
-            let trim_pieces: HashSet<Uuid> = trims.iter().map(|(pi, _, _)| pieces[*pi].id).collect();
-            let (nb_sum, nb_cnt) = neighbour_sums(&positions, &tri_idx);
-            for (pi, panel_idx, pm) in &trims {
-                let piece = &pieces[*pi];
-                let range = &panels[*panel_idx];
-                let mut anchors: Vec<TrimAnchor> = Vec::new();
-                for binding in &stitching.bindings {
-                    let a_has = binding.interface_a.edges.iter().any(|e| e.piece_id == piece.id);
-                    let b_has = binding.interface_b.edges.iter().any(|e| e.piece_id == piece.id);
-                    let (own, other) = match (a_has, b_has) {
-                        (true, false) => (&binding.interface_a, &binding.interface_b),
-                        (false, true) => (&binding.interface_b, &binding.interface_a),
-                        _ => continue,
-                    };
-                    if other.edges.iter().any(|e| trim_pieces.contains(&e.piece_id)) {
-                        continue;
-                    }
-                    let (own_spans, other_spans) =
-                        aligned_interface_spans(&own.edges, &other.edges, &sewn_len);
-                    for side in [1i8, -1i8] {
-                        let own_chain = build_interface_chain_with_spans(
-                            &own.edges,
-                            &own_spans,
-                            side,
-                            &edge_vert_map,
-                        );
-                        let other_chain = build_interface_chain_with_spans(
-                            &other.edges,
-                            &other_spans,
-                            side,
-                            &edge_vert_map,
-                        );
-                        if other_chain.len() < 2 {
+            let mut unplaced: HashSet<Uuid> = trims.iter().map(|(pi, _, _)| pieces[*pi].id).collect();
+            let mut pending: Vec<usize> = (0..trims.len()).collect();
+            while !pending.is_empty() {
+                let (nb_sum, nb_cnt) = neighbour_sums(&positions, &tri_idx);
+                let mut deferred: Vec<usize> = Vec::new();
+                let mut placed_now: Vec<Uuid> = Vec::new();
+                for &ti in &pending {
+                    let (pi, panel_idx, pm) = &trims[ti];
+                    let piece = &pieces[*pi];
+                    let range = &panels[*panel_idx];
+                    let mut anchors: Vec<TrimAnchor> = Vec::new();
+                    let mut waits = false;
+                    for binding in &stitching.bindings {
+                        let a_has = binding.interface_a.edges.iter().any(|e| e.piece_id == piece.id);
+                        let b_has = binding.interface_b.edges.iter().any(|e| e.piece_id == piece.id);
+                        let (own, other) = match (a_has, b_has) {
+                            (true, false) => (&binding.interface_a, &binding.interface_b),
+                            (false, true) => (&binding.interface_b, &binding.interface_a),
+                            _ => continue,
+                        };
+                        if other.edges.iter().any(|e| unplaced.contains(&e.piece_id)) {
+                            waits = true;
                             continue;
                         }
-                        for &(g, u) in &own_chain {
-                            if g < range.start || g >= range.end {
+                        let turned = binding.fold == SeamFold::Turned;
+                        let (own_spans, other_spans) =
+                            aligned_interface_spans(&own.edges, &other.edges, &sewn_len);
+                        for side in [1i8, -1i8] {
+                            let own_chain = build_interface_chain_with_spans(
+                                &own.edges,
+                                &own_spans,
+                                side,
+                                &edge_vert_map,
+                            );
+                            let other_chain = build_interface_chain_with_spans(
+                                &other.edges,
+                                &other_spans,
+                                side,
+                                &edge_vert_map,
+                            );
+                            if other_chain.len() < 2 {
                                 continue;
                             }
-                            let (target, away) =
-                                chain_point(&other_chain, u, &positions, &nb_sum, &nb_cnt);
-                            anchors.push(TrimAnchor {
-                                local_idx: g - range.start,
-                                target,
-                                away,
-                            });
-                        }
-                    }
-                }
-                if let Some(mut newpos) = place_trim(pm, &anchors) {
-                    if piece.cut_quantity == 2 && piece.mirror_fold_edge.is_none() {
-                        let is_second = trims
-                            .iter()
-                            .take_while(|(_, pidx, _)| *pidx < *panel_idx)
-                            .any(|(other_pi, _, _)| *other_pi == *pi);
-                        let radial_shift = if is_second { -0.003_f32 } else { 0.003_f32 };
-                        for p in &mut newpos {
-                            if p.z > 0.0 && p.x.abs() < 0.05 {
-                                let (_, out) = avatar.eval_sdf(*p);
-                                *p = p.add(out.scale(radial_shift));
+                            for &(g, u) in &own_chain {
+                                if g < range.start || g >= range.end {
+                                    continue;
+                                }
+                                let (mut target, mut away) =
+                                    chain_point(&other_chain, u, &positions, &nb_sum, &nb_cnt);
+                                if turned {
+                                    // Fold back over the outside of the piece it is sewn to.
+                                    let (_, out) = avatar.eval_sdf(target);
+                                    target = target.add(out.scale(TURN_GAP));
+                                    away = away.scale(-1.0).add(out.scale(0.35)).normalized();
+                                }
+                                anchors.push(TrimAnchor {
+                                    local_idx: g - range.start,
+                                    target,
+                                    away,
+                                });
                             }
                         }
                     }
-                    positions[range.start..range.end].copy_from_slice(&newpos);
+                    if anchors.is_empty() && waits {
+                        deferred.push(ti);
+                        continue;
+                    }
+                    placed_now.push(piece.id);
+                    if let Some(mut newpos) = place_trim(pm, &anchors) {
+                        // The two copies of a cut-2 trim overlap at the centre front when they
+                        // extend past it (a waistband underlap): start them on either side of each
+                        // other. Copies sewn together at a centre-front seam meet edge to edge and
+                        // stay where they are, or the shift opens a step at the seam.
+                        let joined_at_cf = piece.seam_loop.edges.iter().any(|e| {
+                            let l = e.label.to_lowercase();
+                            (l.contains("center front") || l.contains("centre front"))
+                                && !piece.zippers.iter().any(|z| z.edge_id == e.id)
+                        });
+                        if piece.cut_quantity == 2
+                            && piece.mirror_fold_edge.is_none()
+                            && !joined_at_cf
+                        {
+                            let is_second = trims
+                                .iter()
+                                .take_while(|(_, pidx, _)| *pidx < *panel_idx)
+                                .any(|(other_pi, _, _)| *other_pi == *pi);
+                            let radial_shift = if is_second { -0.003_f32 } else { 0.003_f32 };
+                            for p in &mut newpos {
+                                if p.z > 0.0 && p.x.abs() < 0.05 {
+                                    let (_, out) = avatar.eval_sdf(*p);
+                                    *p = p.add(out.scale(radial_shift));
+                                }
+                            }
+                        }
+                        positions[range.start..range.end].copy_from_slice(&newpos);
+                    }
                 }
+                for id in placed_now {
+                    unplaced.remove(&id);
+                }
+                if deferred.len() == pending.len() {
+                    break;
+                }
+                pending = deferred;
             }
         }
 
@@ -2167,12 +2233,14 @@ impl ClothSimSession {
             .collect();
         let (seam_welds, vert_root) = build_seam_welds(positions.len(), &sew);
         let interior_hinge_count = hinges.len();
+        let turned_roots: HashSet<usize> = turned_verts.iter().map(|&v| vert_root[v]).collect();
         let cross_hinges = build_cross_seam_hinges(
             &tri_idx,
             &tri_grain,
             &tri_slot,
             &rest2d,
             &vert_root,
+            &turned_roots,
         );
         let mut hinges = hinges;
         hinges.extend(cross_hinges);
@@ -3372,6 +3440,14 @@ impl ClothSimSession {
                             layered,
                             &mut self.self_contacts,
                         );
+                        if layered {
+                            let lc = &self.layer_contacts;
+                            self.self_contacts.retain(|c| {
+                                [c.vert, c.tri[0], c.tri[1], c.tri[2]].iter().all(|&v| {
+                                    lc.get(v).map_or(true, |l| l.iter().all(Option::is_none))
+                                })
+                            });
+                        }
                         resolve_self_contacts(
                             &mut self.core.pos,
                             &mut self.core.prev,
@@ -3475,6 +3551,14 @@ impl ClothSimSession {
                             layered,
                             &mut self.self_contacts,
                         );
+                        if layered {
+                            let lc = &self.layer_contacts;
+                            self.self_contacts.retain(|c| {
+                                [c.vert, c.tri[0], c.tri[1], c.tri[2]].iter().all(|&v| {
+                                    lc.get(v).map_or(true, |l| l.iter().all(Option::is_none))
+                                })
+                            });
+                        }
                         resolve_self_contacts(
                             &mut self.core.pos,
                             &mut self.core.prev,
@@ -4382,6 +4466,193 @@ type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
 /// Projects `p` on the plane of triangle `abc` (normal `(b - a) x (c - a)`). Returns the signed
 /// distance along that normal and the barycentric coordinates of the foot, or `None` when the
 /// foot falls outside the triangle (a 20 % margin closes gaps at folded edges).
+/// Seams between two parts of a multi-part sleeve: `(piece A, A's edges, piece B, B's edges)`.
+/// Such sleeves are closed by their own seams instead of the one-piece underarm rule.
+type SleeveLink = (Uuid, Vec<EdgeRef>, Uuid, Vec<EdgeRef>);
+
+fn sleeve_part_links(pieces: &[PatternPiece], stitching: &StitchingGraph) -> Vec<SleeveLink> {
+    let is_sleeve = |id: Uuid| {
+        pieces.iter().any(|p| {
+            p.id == id
+                && p.visible
+                && matches!(p.arrangement_zone, ArrangementZone::SleeveLeft | ArrangementZone::SleeveRight)
+        })
+    };
+    let single = |edges: &[EdgeRef]| -> Option<Uuid> {
+        let first = edges.first()?.piece_id;
+        edges.iter().all(|e| e.piece_id == first).then_some(first)
+    };
+    stitching
+        .bindings
+        .iter()
+        .filter_map(|b| {
+            let (a, c) = (single(&b.interface_a.edges)?, single(&b.interface_b.edges)?);
+            (a != c && is_sleeve(a) && is_sleeve(c)).then(|| {
+                (a, b.interface_a.edges.clone(), c, b.interface_b.edges.clone())
+            })
+        })
+        .collect()
+}
+
+/// First and last point of a seam chain in a mesh's 2D frame, in sewing order.
+fn chain_ends(pm: &PanelMesh, edges: &[EdgeRef]) -> Option<(Point2, Point2)> {
+    let at = |e: &EdgeRef, frac: f64| -> Option<Point2> {
+        pm.boundary_refs
+            .iter()
+            .filter(|b| b.edge_id == e.edge_id)
+            .min_by(|x, y| {
+                (x.edge_frac - frac).abs().partial_cmp(&(y.edge_frac - frac).abs()).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|b| pm.raw_2d_mm[b.vertex_idx])
+    };
+    let (first, last) = (edges.first()?, edges.last()?);
+    let start = at(first, if first.dir >= 0 { 0.0 } else { 1.0 })?;
+    let end = at(last, if last.dir >= 0 { 1.0 } else { 0.0 })?;
+    Some((start, end))
+}
+
+/// For a part of a multi-part sleeve: its points and the whole sleeve's points (uv, m), with
+/// every part laid next to the part with the cap crest along the seams that join them, as if
+/// the sleeve were one piece cut apart. `mesh` meshes another part on the same side.
+fn sleeve_group_frame(
+    p: &PatternPiece,
+    pm: &PanelMesh,
+    pieces: &[PatternPiece],
+    links: &[SleeveLink],
+    mesh: impl Fn(&PatternPiece) -> Option<PanelMesh>,
+) -> Option<(Vec<(f32, f32)>, Vec<(f32, f32)>)> {
+    if !links.iter().any(|l| l.0 == p.id || l.2 == p.id) {
+        return None;
+    }
+    let mut members = vec![p.id];
+    let mut k = 0;
+    while k < members.len() {
+        for l in links {
+            for (x, y) in [(l.0, l.2), (l.2, l.0)] {
+                if x == members[k] && !members.contains(&y) {
+                    members.push(y);
+                }
+            }
+        }
+        k += 1;
+    }
+    let mut meshes: HashMap<Uuid, PanelMesh> = HashMap::new();
+    meshes.insert(p.id, pm.clone());
+    for &id in &members[1..] {
+        let q = pieces.iter().find(|q| q.id == id)?;
+        meshes.insert(id, mesh(q)?);
+    }
+    let top_y = |id: &Uuid| meshes[id].raw_2d_mm.iter().map(|q| q.y).fold(f64::MIN, f64::max);
+    let primary = *members.iter().max_by(|a, b| top_y(a).partial_cmp(&top_y(b)).unwrap_or(std::cmp::Ordering::Equal))?;
+    // Rigid placement of each part: q -> rotate(q - from, angle) + to.
+    let mut xf: HashMap<Uuid, (Point2, f64, Point2)> = HashMap::new();
+    xf.insert(primary, (Point2::new(0.0, 0.0), 0.0, Point2::new(0.0, 0.0)));
+    let apply = |t: &(Point2, f64, Point2), q: Point2| q.sub(t.0).rotate_around(Point2::new(0.0, 0.0), t.1).add(t.2);
+    loop {
+        let mut progressed = false;
+        for l in links {
+            for (x, ex, y, ey) in [(l.0, &l.1, l.2, &l.3), (l.2, &l.3, l.0, &l.1)] {
+                if !xf.contains_key(&x) || xf.contains_key(&y) {
+                    continue;
+                }
+                let (Some(mx), Some(my)) = (meshes.get(&x), meshes.get(&y)) else { continue };
+                let (Some((xs, xe)), Some((ys, ye))) = (chain_ends(mx, ex), chain_ends(my, ey)) else {
+                    continue;
+                };
+                let (xs, xe) = (apply(&xf[&x], xs), apply(&xf[&x], xe));
+                let (dx, dy) = (xe.sub(xs), ye.sub(ys));
+                let angle = dx.y.atan2(dx.x) - dy.y.atan2(dy.x);
+                xf.insert(y, (ys, angle, xs));
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    if xf.len() != members.len() {
+        return None;
+    }
+    let laid = |id: &Uuid| -> Vec<Point2> { meshes[id].raw_2d_mm.iter().map(|&q| apply(&xf[id], q)).collect() };
+    let frame_mm: Vec<Point2> = members.iter().flat_map(laid).collect();
+    let (mut lo, mut hi) = (Point2::new(f64::MAX, f64::MAX), Point2::new(f64::MIN, f64::MIN));
+    for q in &frame_mm {
+        lo = Point2::new(lo.x.min(q.x), lo.y.min(q.y));
+        hi = Point2::new(hi.x.max(q.x), hi.y.max(q.y));
+    }
+    let c = lo.lerp(hi, 0.5);
+    let uv = |q: &Point2| (((q.x - c.x) * 0.001) as f32, ((q.y - c.y) * 0.001) as f32);
+    Some((laid(&p.id).iter().map(uv).collect(), frame_mm.iter().map(uv).collect()))
+}
+
+/// 2D x (in the mesh's own frame) of the centre line for a torso or skirt panel with no centre
+/// edge of its own, such as the side panel of a princess seam: its seam with a centre panel is
+/// laid as far from the centre line as that seam sits on the centre panel.
+fn side_panel_center_x(
+    p: &PatternPiece,
+    pm: &PanelMesh,
+    pieces: &[PatternPiece],
+    stitching: &StitchingGraph,
+) -> Option<f64> {
+    let torso = |z: ArrangementZone| {
+        matches!(
+            z,
+            ArrangementZone::FrontTorso | ArrangementZone::BackTorso | ArrangementZone::FrontSkirt | ArrangementZone::BackSkirt
+        )
+    };
+    let has_centre = |q: &PatternPiece| {
+        q.mirror_fold_edge.is_some() || q.seam_loop.edges.iter().any(|e| is_center_label(&e.label))
+    };
+    if !torso(p.arrangement_zone) || has_centre(p) {
+        return None;
+    }
+    for b in &stitching.bindings {
+        for (own, other) in [(&b.interface_a, &b.interface_b), (&b.interface_b, &b.interface_a)] {
+            if own.edges.is_empty() || !own.edges.iter().all(|e| e.piece_id == p.id) {
+                continue;
+            }
+            let Some(q) = other.edges.first().and_then(|e| pieces.iter().find(|q| q.id == e.piece_id)) else {
+                continue;
+            };
+            if q.arrangement_zone != p.arrangement_zone
+                || !has_centre(q)
+                || !other.edges.iter().all(|e| e.piece_id == q.id)
+            {
+                continue;
+            }
+            let mean_x = |edges: &mut dyn Iterator<Item = &modelist_core::model::PolyEdge>| -> Option<f64> {
+                let xs: Vec<f64> = edges
+                    .flat_map(|e| (0..=8).map(move |k| eval_edge_point(e, k as f64 / 8.0).x))
+                    .collect();
+                (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
+            };
+            let qc = if let Some(fi) = q.mirror_fold_edge {
+                q.seam_loop.edges.get(fi).map(|e| 0.5 * (e.start.x + e.end().x))
+            } else {
+                mean_x(&mut q.seam_loop.edges.iter().filter(|e| is_center_label(&e.label)))
+            };
+            let other_ids: Vec<Uuid> = other.edges.iter().map(|e| e.edge_id).collect();
+            let q_seam = mean_x(&mut q.seam_loop.edges.iter().filter(|e| other_ids.contains(&e.id)));
+            let (Some(qc), Some(q_seam)) = (qc, q_seam) else { continue };
+            let dist = (q_seam - qc).abs();
+            let own_ids: Vec<Uuid> = own.edges.iter().map(|e| e.edge_id).collect();
+            let seam: Vec<f64> = pm
+                .boundary_refs
+                .iter()
+                .filter(|r| own_ids.contains(&r.edge_id))
+                .map(|r| pm.raw_2d_mm[r.vertex_idx].x)
+                .collect();
+            if seam.is_empty() || pm.raw_2d_mm.is_empty() {
+                continue;
+            }
+            let seam_x = seam.iter().sum::<f64>() / seam.len() as f64;
+            let bulk_x = pm.raw_2d_mm.iter().map(|q| q.x).sum::<f64>() / pm.raw_2d_mm.len() as f64;
+            return Some(if bulk_x >= seam_x { seam_x - dist } else { seam_x + dist });
+        }
+    }
+    None
+}
+
 fn project_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f32, [f32; 3])> {
     const MARGIN: f32 = -0.2;
     let ab = b.sub(a);
@@ -4809,9 +5080,11 @@ fn build_conformal_edge_stations(
     for binding in &stitching.bindings {
         add_interface_pair(&binding.interface_a.edges, &binding.interface_b.edges);
     }
+    let sleeve_links = sleeve_part_links(pieces, stitching);
     for p in pieces.iter().filter(|p| p.visible) {
         if matches!(p.arrangement_zone, ArrangementZone::SleeveLeft | ArrangementZone::SleeveRight)
             && p.seam_loop.edges.len() >= 5
+            && !sleeve_links.iter().any(|l| l.0 == p.id || l.2 == p.id)
         {
             let e_bu = [EdgeRef {
                 piece_id: p.id,
@@ -4879,6 +5152,7 @@ fn build_cross_seam_hinges(
     tri_slot: &[u16],
     rest2d: &[Point2],
     vert_root: &[usize],
+    turned_roots: &HashSet<usize>,
 ) -> Vec<HingeElem> {
     let mut edge_count: HashMap<(usize, usize), usize> = HashMap::new();
     for &[a, b, c] in tri_idx {
@@ -4906,7 +5180,7 @@ fn build_cross_seam_hinges(
             }
             let ru = vert_root[u];
             let rv = vert_root[v];
-            if ru == rv {
+            if ru == rv || (turned_roots.contains(&ru) && turned_roots.contains(&rv)) {
                 continue;
             }
             let wkey = if ru < rv { (ru, rv) } else { (rv, ru) };

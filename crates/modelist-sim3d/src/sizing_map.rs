@@ -553,6 +553,7 @@ mod tests {
                 ease_min_mm: -5.0,
                 ease_max_mm: 5.0,
                 auto_partner_notches: false,
+                fold: Default::default(),
             }],
         };
         let mat = SolverMaterial::from_spec(&FabricSpec::from_preset("cotton_poplin"), false);

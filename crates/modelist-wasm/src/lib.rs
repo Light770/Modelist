@@ -7,7 +7,7 @@ use modelist_core::interop::{
 use modelist_core::model::{
     det_id, BodyMeasurements, CornerRule, EaseSpec, EdgeRef, EvaluatedPiece, FabricSpec,
     GradeMode, GrainRotationMode, HingeMode, NotchStyle, ParametricOp, ParametricVar,
-    PatternProject, SeamBinding, SeamDriver, SeamInterface, SeamType, StackAnchor,
+    PatternProject, SeamBinding, SeamDriver, SeamFold, SeamInterface, SeamType, StackAnchor,
     StitchingGraph, PatternPiece, remap_entity_ids,
 };
 use modelist_core::container::{is_container, read_container, write_container, ContainerPart, WriteOptions};
@@ -123,6 +123,7 @@ struct StitchLinkSummary {
     ease: EaseSpec,
     driver: SeamDriver,
     seam_type: SeamType,
+    fold: SeamFold,
     auto_partner_notches: bool,
     status: String,
     color_idx: usize,
@@ -1059,6 +1060,7 @@ impl ModelistSession {
             ease,
             driver: drv,
             seam_type: st,
+            fold: SeamFold::Flat,
             ease_min_mm: ease_min,
             ease_max_mm: ease_max,
             auto_partner_notches,
@@ -1406,6 +1408,7 @@ impl ModelistSession {
         ease_json: &str,
         seam_type: &str,
         auto_partner_notches: bool,
+        fold: &str,
     ) {
         let Ok(bid) = Uuid::parse_str(binding_id) else {
             return;
@@ -1433,6 +1436,7 @@ impl ModelistSession {
             ease,
             seam_type: st,
             auto_partner_notches,
+            fold: if fold == "turned" { SeamFold::Turned } else { SeamFold::Flat },
         });
         self.recompute();
     }
@@ -1496,6 +1500,7 @@ impl ModelistSession {
             ease_min_mm: -3.0,
             ease_max_mm: 25.0,
             auto_partner_notches: true,
+            fold: Default::default(),
         };
         let op_id = self.next_op_id("add_binding");
         self.insert_op(ParametricOp::AddSeamBinding {
@@ -2164,6 +2169,7 @@ impl ModelistSession {
                     ease: b.ease,
                     driver: b.driver,
                     seam_type: b.seam_type,
+                    fold: b.fold,
                     auto_partner_notches: b.auto_partner_notches,
                     status,
                     color_idx: bi,

@@ -896,6 +896,26 @@ export const en = {
   'left.duplicateGarment': 'Duplicate garment (with its history)',
   'status.garmentSaved': '{name} saved to My garments',
   'status.garmentInserted': '{name} inserted',
+
+  // --- Library basics (FreeSewing-derived) ---
+  'template.tapered_chino.name': 'Flat-Front Tapered Chino',
+  'template.tapered_chino.description': 'Everyday flat-front trouser tapered from the hip to a narrow hem, with a fly zip and a straight waistband.',
+  'template.tank_top.name': 'Tank Top',
+  'template.tank_top.description': 'Sleeveless knit top with shoulder straps, a scooped neck and bound neck and armholes.',
+  'template.crew_sweatshirt.name': 'Crew-Neck Sweatshirt',
+  'template.crew_sweatshirt.description': 'Relaxed sweatshirt with a slightly dropped shoulder, a long set-in sleeve, and rib neck, cuffs and hem band.',
+  'template.pullover_hoodie.name': 'Pullover Hoodie',
+  'template.pullover_hoodie.description': 'Relaxed pullover with a two-piece hood, a dropped shoulder, rib cuffs and a rib hem band.',
+  'template.band_collar_shirt.name': 'Button-Up Shirt',
+  'template.band_collar_shirt.description': 'Relaxed woven shirt with a collar on a stand, a cut-on button stand, a shirt-tail hem, and gathered cuffs that button over a sleeve placket. Set the collar height to 0 for a band collar.',
+  'template.circle_skirt.name': 'Circle Skirt',
+  'template.circle_skirt.description': 'Flared skirt from a quarter to a full circle, with a centre back zip and a straight waistband.',
+  'template.pencil_skirt.name': 'Pencil Skirt',
+  'template.pencil_skirt.description': 'Straight fitted skirt with waist darts, a centre back zip, a walking vent and a straight waistband.',
+
+  // --- Library blocks ---
+  'template.princess_jacket.name': 'Princess-Line Jacket Block',
+  'template.princess_jacket.description': 'Hip-length jacket foundation shaped by shoulder princess seams front and back, with bust shaping and a two-part sleeve pitched forward.',
 } as const;
 
 export type MessageKey = keyof typeof en;

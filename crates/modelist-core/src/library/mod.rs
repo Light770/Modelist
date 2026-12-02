@@ -20,7 +20,11 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 pub mod boxy_tee;
+pub mod jacket;
 pub mod jogger;
+pub mod knit_top;
+pub mod shirt;
+pub mod skirts;
 pub mod wide_trouser;
 
 #[cfg(test)]
@@ -187,6 +191,162 @@ pub static TEMPLATE_CATALOG: &[TemplateInfo] = &[
         default_fabric: "fleece_sweatshirt",
         role_fabrics: &[("rib", "rib_cuff_elastic")],
     },
+    TemplateInfo {
+        id: wide_trouser::CHINO_ID,
+        name: "Flat-Front Tapered Chino",
+        category: TemplateCategory::Style,
+        garment: "trousers",
+        silhouette: "tapered",
+        description: "Everyday flat-front trouser tapered from the hip to a narrow hem, with a \
+                      fly zip and a straight waistband.",
+        tags: &["unisex", "chino", "tapered", "flat front", "basic"],
+        measurement_keys: &["waist", "hip", "inseam", "crotch_depth", "waist_to_hip"],
+        ease_keys: &[],
+        view_region: ViewRegion::Legs,
+        default_fabric: "cotton_twill",
+        role_fabrics: &[],
+    },
+    TemplateInfo {
+        id: knit_top::TANK_ID,
+        name: "Tank Top",
+        category: TemplateCategory::Style,
+        garment: "top",
+        silhouette: "relaxed",
+        description: "Sleeveless knit top with shoulder straps, a scooped neck and bound \
+                      neck and armholes.",
+        tags: &["unisex", "tank", "sleeveless", "knit", "basic"],
+        measurement_keys: &["bust", "back_waist_len", "armscye_depth"],
+        ease_keys: &[],
+        view_region: ViewRegion::Torso,
+        default_fabric: "jersey_knit",
+        role_fabrics: &[("rib", "rib_knit")],
+    },
+    TemplateInfo {
+        id: knit_top::SWEAT_ID,
+        name: "Crew-Neck Sweatshirt",
+        category: TemplateCategory::Style,
+        garment: "top",
+        silhouette: "relaxed",
+        description: "Relaxed sweatshirt with a slightly dropped shoulder, a long set-in \
+                      sleeve, and rib neck, cuffs and hem band.",
+        tags: &["unisex", "sweatshirt", "fleece", "rib", "basic"],
+        measurement_keys: &[
+            "bust",
+            "back_waist_len",
+            "shoulder_width",
+            "armscye_depth",
+            "bicep",
+            "sleeve_len",
+            "wrist",
+        ],
+        ease_keys: &[],
+        view_region: ViewRegion::Torso,
+        default_fabric: "fleece_sweatshirt",
+        role_fabrics: &[("rib", "rib_knit")],
+    },
+    TemplateInfo {
+        id: knit_top::HOODIE_ID,
+        name: "Pullover Hoodie",
+        category: TemplateCategory::Style,
+        garment: "top",
+        silhouette: "relaxed",
+        description: "Relaxed pullover with a two-piece hood, a dropped shoulder, rib cuffs \
+                      and a rib hem band.",
+        tags: &["unisex", "hoodie", "fleece", "streetwear", "basic"],
+        measurement_keys: &[
+            "bust",
+            "back_waist_len",
+            "shoulder_width",
+            "armscye_depth",
+            "bicep",
+            "sleeve_len",
+            "wrist",
+        ],
+        ease_keys: &[],
+        view_region: ViewRegion::Torso,
+        default_fabric: "fleece_sweatshirt",
+        role_fabrics: &[("rib", "rib_knit")],
+    },
+    TemplateInfo {
+        id: shirt::TEMPLATE_ID,
+        name: "Button-Up Shirt",
+        category: TemplateCategory::Style,
+        garment: "top",
+        silhouette: "relaxed",
+        description: "Relaxed woven shirt with a collar on a stand, a cut-on button stand, a \
+                      shirt-tail hem, and gathered cuffs that button over a sleeve placket. Set \
+                      the collar height to 0 for a band collar.",
+        tags: &["unisex", "shirt", "collar", "stand collar", "woven", "basic"],
+        measurement_keys: &[
+            "bust",
+            "back_waist_len",
+            "shoulder_width",
+            "armscye_depth",
+            "bicep",
+            "sleeve_len",
+            "wrist",
+        ],
+        ease_keys: &[],
+        view_region: ViewRegion::Torso,
+        default_fabric: "cotton_poplin",
+        role_fabrics: &[],
+    },
+    TemplateInfo {
+        id: jacket::TEMPLATE_ID,
+        name: "Princess-Line Jacket Block",
+        category: TemplateCategory::Style,
+        garment: "jacket",
+        silhouette: "fitted",
+        description: "Hip-length jacket foundation shaped by shoulder princess seams front and \
+                      back, with bust shaping and a two-part sleeve pitched forward.",
+        tags: &["block", "jacket", "princess seam", "two-part sleeve", "woven", "tailoring"],
+        measurement_keys: &[
+            "bust",
+            "waist",
+            "hip",
+            "back_waist_len",
+            "waist_to_hip",
+            "shoulder_width",
+            "armscye_depth",
+            "bicep",
+            "sleeve_len",
+            "wrist",
+        ],
+        ease_keys: &[],
+        view_region: ViewRegion::Torso,
+        default_fabric: "wool_suiting",
+        role_fabrics: &[],
+    },
+    TemplateInfo {
+        id: skirts::CIRCLE_ID,
+        name: "Circle Skirt",
+        category: TemplateCategory::Style,
+        garment: "skirt",
+        silhouette: "circle",
+        description: "Flared skirt from a quarter to a full circle, with a centre back zip \
+                      and a straight waistband.",
+        tags: &["circle", "flared", "skirt", "basic"],
+        measurement_keys: &["waist", "skirt_len"],
+        ease_keys: &[],
+        view_region: ViewRegion::Hips,
+        default_fabric: "cotton_poplin",
+        role_fabrics: &[],
+    },
+    TemplateInfo {
+        id: skirts::PENCIL_ID,
+        name: "Pencil Skirt",
+        category: TemplateCategory::Style,
+        garment: "skirt",
+        silhouette: "fitted",
+        description: "Straight fitted skirt with waist darts, a centre back zip, a walking \
+                      vent and a straight waistband.",
+        tags: &["pencil", "fitted", "skirt", "darts", "basic"],
+        measurement_keys: &["waist", "hip", "skirt_len", "waist_to_hip"],
+        ease_keys: &[],
+        view_region: ViewRegion::Hips,
+        default_fabric: "wool_suiting",
+        role_fabrics: &[],
+    },
 ];
 
 pub fn template_catalog() -> &'static [TemplateInfo] {
@@ -211,6 +371,16 @@ pub(crate) fn library_default_variables(template_id: &str) -> Option<Vec<Paramet
             Some(wide_trouser::default_variables(wide_trouser::LegShape::Barrel))
         }
         jogger::TEMPLATE_ID => Some(jogger::default_variables()),
+        wide_trouser::CHINO_ID => {
+            Some(wide_trouser::default_variables(wide_trouser::LegShape::Tapered))
+        }
+        knit_top::TANK_ID => Some(knit_top::default_variables(knit_top::KnitStyle::Tank)),
+        knit_top::SWEAT_ID => Some(knit_top::default_variables(knit_top::KnitStyle::Sweatshirt)),
+        knit_top::HOODIE_ID => Some(knit_top::default_variables(knit_top::KnitStyle::Hoodie)),
+        skirts::CIRCLE_ID => Some(skirts::circle_variables()),
+        skirts::PENCIL_ID => Some(skirts::pencil_variables()),
+        shirt::TEMPLATE_ID => Some(shirt::default_variables()),
+        jacket::TEMPLATE_ID => Some(jacket::default_variables()),
         _ => None,
     }
 }
@@ -239,6 +409,20 @@ pub(crate) fn build_library_template(
             vals,
         )),
         jogger::TEMPLATE_ID => Some(jogger::build(m, ease, vals)),
+        wide_trouser::CHINO_ID => Some(wide_trouser::build(
+            wide_trouser::CHINO_ID,
+            wide_trouser::LegShape::Tapered,
+            m,
+            ease,
+            vals,
+        )),
+        knit_top::TANK_ID => Some(knit_top::build(knit_top::KnitStyle::Tank, m, ease, vals)),
+        knit_top::SWEAT_ID => Some(knit_top::build(knit_top::KnitStyle::Sweatshirt, m, ease, vals)),
+        knit_top::HOODIE_ID => Some(knit_top::build(knit_top::KnitStyle::Hoodie, m, ease, vals)),
+        skirts::CIRCLE_ID => Some(skirts::build_circle(m, ease, vals)),
+        skirts::PENCIL_ID => Some(skirts::build_pencil(m, ease, vals)),
+        shirt::TEMPLATE_ID => Some(shirt::build(m, ease, vals)),
+        jacket::TEMPLATE_ID => Some(jacket::build(m, ease, vals)),
         _ => None,
     }
 }
@@ -375,6 +559,7 @@ pub(crate) fn binding(
         ease_min_mm,
         ease_max_mm,
         auto_partner_notches: true,
+        fold: Default::default(),
     }
 }
 

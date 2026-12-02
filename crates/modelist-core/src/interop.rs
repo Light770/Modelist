@@ -774,6 +774,35 @@ pub fn export_svg_mm(
         svg.push_str(&format!(
             "      <line x1=\"{gx0:.2}\" y1=\"{gy0:.2}\" x2=\"{gx1:.2}\" y2=\"{gy1:.2}\" stroke=\"#2563eb\" stroke-width=\"0.45\" />\n"
         ));
+        // Internal lines (fold, button and placement lines), dart legs and cutouts
+        for il in &ep.piece.internal_lines {
+            let d = open_poly_to_svg_path(&il.pts, &to_svg);
+            if !d.is_empty() {
+                let dash = if il.dashed { " stroke-dasharray=\"3 2\"" } else { "" };
+                svg.push_str(&format!(
+                    "      <path class=\"internal-line\" d=\"{d}\" fill=\"none\" stroke=\"#475569\" stroke-width=\"0.45\"{dash} />\n"
+                ));
+            }
+        }
+        for dart in &ep.piece.darts {
+            if let Some(ei) = dart.resolve_edge_idx(&ep.piece.seam_loop) {
+                let edge = &ep.piece.seam_loop.edges[ei];
+                let a = crate::curve::eval_edge_point(edge, dart.leg_a_t);
+                let b = crate::curve::eval_edge_point(edge, dart.leg_b_t);
+                let d = open_poly_to_svg_path(&[a, dart.apex, b], &to_svg);
+                svg.push_str(&format!(
+                    "      <path class=\"dart\" d=\"{d}\" fill=\"none\" stroke=\"#111827\" stroke-width=\"0.6\" />\n"
+                ));
+            }
+        }
+        for cutout in &ep.cutout_cutlines {
+            let d = poly_to_svg_path(cutout, &to_svg);
+            if !d.is_empty() {
+                svg.push_str(&format!(
+                    "      <path class=\"cutout\" d=\"{d}\" fill=\"none\" stroke=\"#d97706\" stroke-width=\"0.55\" />\n"
+                ));
+            }
+        }
         // Notches
         for n in &ep.projected_notches {
             let (nx0, ny0) = to_svg(n.cut_pt);
@@ -811,6 +840,14 @@ fn poly_to_svg_path(pts: &[Point2], to_svg: &impl Fn(Point2) -> (f64, f64)) -> S
         }
     }
     d.push_str(" Z");
+    d
+}
+
+fn open_poly_to_svg_path(pts: &[Point2], to_svg: &impl Fn(Point2) -> (f64, f64)) -> String {
+    let mut d = poly_to_svg_path(pts, to_svg);
+    if d.ends_with(" Z") {
+        d.truncate(d.len() - 2);
+    }
     d
 }
 
@@ -1448,6 +1485,7 @@ pub fn import_garmentcode_json(
                 ease_min_mm: -3.0,
                 ease_max_mm: 3.0,
                 auto_partner_notches: true,
+                fold: Default::default(),
             });
         }
     }

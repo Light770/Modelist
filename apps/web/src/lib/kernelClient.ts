@@ -18,6 +18,7 @@ import type {
   MarkerPlan,
   PdfLayoutPlan,
   SeamDriver,
+  SeamFold,
   SeamType,
   SeamWalkFrame,
   Sim3dStats,
@@ -659,6 +660,7 @@ export const kernel = {
     ease: EaseSpec,
     seamType: SeamType,
     autoPartnerNotches: boolean,
+    fold: SeamFold = 'flat',
   ): UiSnapshot {
     getSession().update_seam_binding(
       bindingId,
@@ -666,6 +668,7 @@ export const kernel = {
       JSON.stringify(ease),
       seamType,
       autoPartnerNotches,
+      fold,
     );
     bumpRender();
     scheduleAutosave();

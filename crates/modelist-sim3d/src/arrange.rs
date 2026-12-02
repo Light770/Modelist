@@ -86,13 +86,14 @@ pub(crate) fn place_panel(
     spawn_pair: bool,
     ctx: &ArrangeCtx,
     inner: &InnerShell,
+    center_x: Option<f64>,
 ) -> Vec<Vec3> {
     match zone {
         ArrangementZone::FrontTorso
         | ArrangementZone::BackTorso
         | ArrangementZone::FrontSkirt
         | ArrangementZone::BackSkirt => {
-            wrap_panel(avatar, pm, piece, zone, side, spawn_pair, ctx, inner)
+            wrap_panel(avatar, pm, piece, zone, side, spawn_pair, ctx, inner, center_x)
         }
         ArrangementZone::SleeveLeft | ArrangementZone::SleeveRight => {
             place_sleeve(avatar, pm, zone, inner)
@@ -140,7 +141,7 @@ impl WrapPath {
     }
 }
 
-fn is_center_label(label: &str) -> bool {
+pub(crate) fn is_center_label(label: &str) -> bool {
     let l = label.to_lowercase();
     l.contains("center") || l.contains("centre") || l.starts_with("cf") || l.starts_with("cb")
 }
@@ -194,10 +195,11 @@ fn wrap_panel(
     spawn_pair: bool,
     ctx: &ArrangeCtx,
     inner: &InnerShell,
+    center_x: Option<f64>,
 ) -> Vec<Vec3> {
     let is_front = matches!(zone, ArrangementZone::FrontTorso | ArrangementZone::FrontSkirt);
     let is_skirt = matches!(zone, ArrangementZone::FrontSkirt | ArrangementZone::BackSkirt);
-    let center_x = panel_center_x(pm, piece, side, spawn_pair);
+    let center_x = center_x.unwrap_or_else(|| panel_center_x(pm, piece, side, spawn_pair));
     let (top_mm, anchor_y) = if is_skirt {
         (ctx.skirt_top_mm, avatar.waist_y + 0.012)
     } else {
@@ -525,11 +527,28 @@ fn place_sleeve(
     zone: ArrangementZone,
     inner: &InnerShell,
 ) -> Vec<Vec3> {
+    place_sleeve_framed(avatar, &pm.rest_uv, &pm.rest_uv, zone, inner, false)
+}
+
+/// Wraps sleeve points `uv` (m) around the arm, measured against `frame`: the points of the
+/// whole sleeve. A one-piece sleeve is its own frame; each part of a multi-part sleeve (top and
+/// under sleeve) is placed against the parts laid out side by side, so together they form one
+/// tube. With `from_crest`, angles around the arm are measured from the cap crest instead of the
+/// middle of each row: the parts of a multi-part sleeve are laid side by side, so their middle is
+/// not the top of the arm.
+pub(crate) fn place_sleeve_framed(
+    avatar: &ParametricAvatar,
+    uv: &[(f32, f32)],
+    frame: &[(f32, f32)],
+    zone: ArrangementZone,
+    inner: &InnerShell,
+    from_crest: bool,
+) -> Vec<Vec3> {
     let s = if zone == ArrangementZone::SleeveRight { -1.0 } else { 1.0 };
     let inner_sleeve = &inner.sleeves[if s > 0.0 { 0 } else { 1 }];
-    let (x_min, x_max, y_min, y_max) = uv_bounds(&pm.rest_uv);
+    let (x_min, x_max, y_min, y_max) = uv_bounds(frame);
     let span_x = (x_max - x_min).max(0.05);
-    let v_widest = widest_band_v(&pm.rest_uv, 0.5 * (y_min + y_max));
+    let v_widest = widest_band_v(frame, 0.5 * (y_min + y_max));
     let (a0, a1) = avatar.arm_segment(s);
     let arm_len = a1.sub(a0).len().max(0.25);
     let axis = a1.sub(a0).normalized();
@@ -543,16 +562,19 @@ fn place_sleeve(
     let cap_h = (y_max - v_widest).max(0.0);
     let drop_shift = (0.11 - cap_h).clamp(0.0, 0.065);
     let cap_origin = a0.add(Vec3::new(0.0, 0.014, 0.0)).add(axis.scale(drop_shift));
-
-    pm.rest_uv
+    let crest_u = frame
         .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map_or(0.0, |c| c.0);
+
+    uv.iter()
         .map(|&(u, v)| {
             // 1:1 along the arm from the cap crest; long sleeves simply extend past the wrist.
             let d_cap = (y_max - v).clamp(0.0, arm_len + 0.12);
             let arm_t = (d_cap / arm_len).clamp(0.0, 1.0);
             let center = cap_origin.add(axis.scale(d_cap));
             let (xn, row_w) = if v <= v_widest {
-                let (lo, hi) = row_x_bounds(&pm.rest_uv, v, x_min, x_max);
+                let (lo, hi) = row_x_bounds(frame, v, x_min, x_max);
                 let rw = (hi - lo).max(0.04);
                 (((u - lo) / rw).clamp(0.0, 1.0), rw)
             } else {
@@ -567,7 +589,7 @@ fn place_sleeve(
                     r = r.max(ri + inner.gap);
                 }
             }
-            let ang = (xn - 0.5) * (row_w / r);
+            let ang = if from_crest { (u - crest_u) / r } else { (xn - 0.5) * (row_w / r) };
             let radial = out_top.scale(ang.cos()).add(fwd.scale(fwd_sign * ang.sin()));
             center.add(radial.scale(r))
         })

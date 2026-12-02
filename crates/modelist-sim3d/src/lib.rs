@@ -257,6 +257,91 @@ mod tests {
     }
 
     #[test]
+    fn test_library_basics_drape_cleanly() {
+        // The basics added from the FreeSewing-derived batch, each in its default fabric.
+        for (tmpl, preset) in [
+            ("tank_top", "jersey_knit"),
+            ("crew_sweatshirt", "fleece_sweatshirt"),
+            ("pullover_hoodie", "fleece_sweatshirt"),
+            ("band_collar_shirt", "cotton_poplin"),
+            ("tapered_chino", "cotton_twill"),
+            ("circle_skirt", "cotton_poplin"),
+            ("pencil_skirt", "wool_suiting"),
+            ("princess_jacket", "wool_suiting"),
+        ] {
+            let sim = drape(tmpl, preset, 120);
+            let q = sim.drape_quality();
+            let (avg_gap, max_gap) = sim.seam_gap_stats_mm();
+            println!("[{tmpl}/{preset}] {q:?} avg_gap={avg_gap:.2}mm max_gap={max_gap:.1}mm");
+            let is_top = !matches!(tmpl, "tapered_chino" | "circle_skirt" | "pencil_skirt");
+            let poke_limit = if is_top { 0 } else { 100 };
+            assert!(q.poke_through_count <= poke_limit, "{tmpl}/{preset} poke-through {q:?}");
+            assert!(q.sharp_crease_pct < 5.0, "{tmpl}/{preset} crumpled {q:?}");
+            assert!(max_gap < 25.0, "{tmpl}/{preset} seam open {max_gap:.1} mm");
+            assert!(sim.flat_positions.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn test_turned_collar_folds_down_over_its_stand() {
+        // The shirt's collar is sewn to the top of its stand with a turned seam: it must lie
+        // folded down over the stand, not stand up above it as a taller band.
+        let (pieces, _) = draft_variant("band_collar_shirt", &[], None);
+        let idx = |name: &str| pieces.iter().position(|p| p.name == name).expect(name) as u32;
+        let (stand, collar) = (idx("Collar Stand"), idx("Collar"));
+        let sim = drape("band_collar_shirt", "cotton_poplin", 120);
+        let ys = |pi: u32| -> Vec<f32> {
+            sim.vertex_pieces()
+                .iter()
+                .enumerate()
+                .filter(|(_, &p)| p == pi)
+                .map(|(v, _)| sim.flat_positions[3 * v + 1])
+                .collect()
+        };
+        let (s, c) = (ys(stand), ys(collar));
+        let radial = |pi: u32| -> f32 {
+            let v: Vec<f32> = sim
+                .vertex_pieces()
+                .iter()
+                .enumerate()
+                .filter(|(_, &p)| p == pi)
+                .map(|(v, _)| {
+                    let (x, z) = (sim.flat_positions[3 * v], sim.flat_positions[3 * v + 2]);
+                    (x * x + z * z).sqrt()
+                })
+                .collect();
+            v.iter().sum::<f32>() / v.len().max(1) as f32
+        };
+        let min = |v: &[f32]| v.iter().copied().fold(f32::MAX, f32::min);
+        eprintln!(
+            "stand min {:.1} radial {:.1} | collar min {:.1} radial {:.1} (mm)",
+            min(&s) * 1000.0,
+            radial(stand) * 1000.0,
+            min(&c) * 1000.0,
+            radial(collar) * 1000.0
+        );
+        let max = |v: &[f32]| v.iter().copied().fold(f32::MIN, f32::max);
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        eprintln!(
+            "stand top {:.1} mm mean {:.1} | collar top {:.1} mean {:.1}",
+            max(&s) * 1000.0,
+            mean(&s) * 1000.0,
+            max(&c) * 1000.0,
+            mean(&c) * 1000.0
+        );
+        if let Ok(dir) = std::env::var("MODELIST_SHIRT_OBJ") {
+            dump_obj(&sim, &format!("{dir}/shirt"));
+        }
+        assert!(!s.is_empty() && !c.is_empty());
+        // Folded down: the collar hangs from the stand's top edge, around and below the stand.
+        assert!(max(&c) < max(&s) + 0.010, "collar stands up above its stand");
+        assert!(mean(&c) < mean(&s) + 0.005, "collar is not folded down");
+        // ...over the outside of the stand, covering the neck seam.
+        assert!(min(&c) < min(&s), "collar does not cover the stand");
+        assert!(radial(collar) > radial(stand), "collar folded inside the stand");
+    }
+
+    #[test]
     fn test_fabric_properties_change_the_drape() {
         // Same tee: a crisp denim stands away from the body, a fluid silk falls onto it.
         let silk = drape("boxy_tee", "silk_charmeuse", 120).stats();

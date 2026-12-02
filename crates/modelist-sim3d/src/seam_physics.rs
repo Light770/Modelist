@@ -336,6 +336,7 @@ mod tests {
                     ease_min_mm: -2.0,
                     ease_max_mm: 2.0,
                     auto_partner_notches: false,
+                    fold: Default::default(),
                 }],
             };
             compute_seam_band_data(

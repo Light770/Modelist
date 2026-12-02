@@ -60,6 +60,8 @@ export type EaseSpec =
 
 export type SeamDriver = 'driver_a' | 'driver_b' | 'mutual' | 'monitor_only';
 export type SeamType = 'plain' | 'overlock' | 'french' | 'flat_felled' | 'gathered';
+/** Flat seams open out; turned seams fold the two pieces back onto each other (collars, facings). */
+export type SeamFold = 'flat' | 'turned';
 export type GrainRotationMode = 'one_way' | 'two_way' | 'bias' | 'free';
 export type GradeMode = 'parametric_mtm' | 'rule_based_rtw' | 'hybrid_differential';
 export type StackAnchor = 'grainline_midpoint' | 'bust_or_waist_center' | 'top_left_anchor';
@@ -277,6 +279,7 @@ export interface StitchLinkSummary {
   ease: EaseSpec;
   driver: SeamDriver;
   seam_type: SeamType;
+  fold: SeamFold;
   auto_partner_notches: boolean;
   status: 'ok' | 'tight' | 'excess';
   color_idx: number;

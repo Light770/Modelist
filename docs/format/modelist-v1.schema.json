@@ -1640,6 +1640,10 @@
             "ease": {
               "$ref": "#/$defs/EaseSpec"
             },
+            "fold": {
+              "$ref": "#/$defs/SeamFold",
+              "default": "flat"
+            },
             "id": {
               "format": "uuid",
               "type": "string"
@@ -2390,6 +2394,10 @@
           "format": "double",
           "type": "number"
         },
+        "fold": {
+          "$ref": "#/$defs/SeamFold",
+          "default": "flat"
+        },
         "id": {
           "format": "uuid",
           "type": "string"
@@ -2424,6 +2432,14 @@
         "driver_b",
         "mutual",
         "monitor_only"
+      ],
+      "type": "string"
+    },
+    "SeamFold": {
+      "description": "How the two sides of a seam sit in 3D once sewn.\n\n`Flat` seams open out flat (the cloth continues across the seam). `Turned` seams fold the two\npieces back onto each other: a facing turned to the inside, or a collar folded down over its\nstand. The 3D fit lays turned trims folded over and lets the seam hinge freely.",
+      "enum": [
+        "flat",
+        "turned"
       ],
       "type": "string"
     },

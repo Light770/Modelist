@@ -898,4 +898,24 @@ export const fr: Record<MessageKey, string> = {
   'left.duplicateGarment': 'Dupliquer le vêtement (avec son historique)',
   'status.garmentSaved': '{name} enregistré dans Mes vêtements',
   'status.garmentInserted': '{name} inséré',
+
+  // --- Library basics (FreeSewing-derived) ---
+  'template.tapered_chino.name': 'Chino fuselé sans pinces',
+  'template.tapered_chino.description': 'Pantalon de tous les jours sans pinces, fuselé de la hanche à un bas étroit, avec braguette zippée et ceinture droite.',
+  'template.tank_top.name': 'Débardeur',
+  'template.tank_top.description': 'Haut en maille sans manches, à bretelles, encolure dégagée, encolure et emmanchures bordées.',
+  'template.crew_sweatshirt.name': 'Sweat col rond',
+  'template.crew_sweatshirt.description': 'Sweat ample à épaule légèrement tombante, manche montée longue, bord-côte à l’encolure, aux poignets et en bas.',
+  'template.pullover_hoodie.name': 'Sweat à capuche',
+  'template.pullover_hoodie.description': 'Sweat ample à capuche en deux parties, épaule tombante, poignets et bas en bord-côte.',
+  'template.band_collar_shirt.name': 'Chemise boutonnée',
+  'template.band_collar_shirt.description': 'Chemise ample en chaîne et trame : col sur pied, patte de boutonnage à même, bas arrondi, poignets froncés boutonnés sur une patte de manche. Hauteur de col à 0 pour un col officier.',
+  'template.circle_skirt.name': 'Jupe cercle',
+  'template.circle_skirt.description': 'Jupe évasée, du quart de cercle au cercle complet, zip au milieu dos et ceinture droite.',
+  'template.pencil_skirt.name': 'Jupe crayon',
+  'template.pencil_skirt.description': 'Jupe droite ajustée : pinces à la taille, zip au milieu dos, fente de marche et ceinture droite.',
+
+  // --- Library blocks ---
+  'template.princess_jacket.name': 'Bloc veste à découpes princesse',
+  'template.princess_jacket.description': 'Base de veste à hauteur de hanches, galbée par des découpes princesse partant de l\'épaule devant et dos, avec galbe de poitrine et manche tailleur en deux parties orientée vers l\'avant.',
 };

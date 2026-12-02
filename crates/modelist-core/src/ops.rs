@@ -808,6 +808,7 @@ pub fn apply_style_line_split(
         ease_min_mm: -1.5,
         ease_max_mm: 1.5,
         auto_partner_notches: true,
+        fold: Default::default(),
     });
 
     pieces[pos] = piece_a;
