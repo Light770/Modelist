@@ -28,7 +28,7 @@ use crate::drawstring::{DrawstringSim, EyeletAnchor};
 use crate::material::{MaterialSet, SolverMaterial, LOCK_STIFFENING};
 use crate::mesher::{edge_sewn_length_mm, mesh_pattern_piece_with_stations, PanelMesh};
 use crate::seam_physics::compute_seam_band_data;
-use crate::self_collide::{resolve_self_contacts, ClothSpatialHash, SelfContact};
+use crate::self_collide::{resolve_edge_contacts, resolve_flips, resolve_self_contacts, ClothSpatialHash, EdgeContact, SelfContact, Untangle};
 use crate::sizing_map::{SizingBounds, SizingMap};
 use crate::vbd::{GrabState, VbdGpuMeta, VbdSolverState, VBD_SUBSTEPS};
 use modelist_core::curve::{edge_total_length, eval_edge_point, invert_edge_arc_length};
@@ -60,6 +60,10 @@ pub(crate) const MAX_SEPARATION: f32 = 0.0003;
 const WAIST_SLACK: f32 = 0.015;
 /// Clearance an outer garment layer is placed at around the inner layer's cloth, m.
 const LAYER_PLACE_GAP: f32 = 0.010;
+/// Substeps between edge-edge contact searches (contacts are re-measured every substep).
+const EDGE_DETECT_EVERY: u32 = 12;
+/// Frames between global intersection analyses (their pushes stay active in between).
+const UNTANGLE_EVERY: u32 = 2;
 /// Gap a turned trim is laid at outside the piece it folds over, m.
 const TURN_GAP: f32 = 0.004;
 /// Air gap kept between two garment layers on top of their half thicknesses, m.
@@ -1207,6 +1211,32 @@ struct LayerContact {
     /// the layer order. Otherwise the parts sit side by side and simply keep apart on the side
     /// they are on now, both giving way.
     stacked: bool,
+    /// Same garment layer, different body zones (a sleeve against a torso panel): the two
+    /// meet outside to outside, so the vertex must be on the triangle's outer side, and both
+    /// give way.
+    peer: bool,
+    /// Sleeve against torso panel, outside to outside (same layer or not).
+    zone: bool,
+}
+
+/// Least cosine between a cloth normal and the body's outward direction under it for the cloth
+/// to count as lying the right way out (zone contacts).
+const ZONE_UNFOLDED: f32 = 0.3;
+
+/// Arrangement zone class of a vertex, for zone contacts.
+const ZONE_OTHER: u8 = 0;
+const ZONE_TORSO: u8 = 1;
+const ZONE_SLEEVE: u8 = 2;
+
+/// The zone rule: a vertex of one zone class and a triangle of another (a sleeve and a torso
+/// panel) meet outside to outside when they face each other (`normal_dot`: cosine between the
+/// vertex normal and the triangle normal) and the cloth lies the right way out over the body.
+pub(crate) fn zone_pair(zv: u8, zt: u8, normal_dot: f32, unfolded: bool) -> bool {
+    zv != ZONE_OTHER
+        && zt != ZONE_OTHER
+        && zv != zt
+        && unfolded
+        && normal_dot <= -crate::self_collide::ZONE_FACING
 }
 
 pub(crate) struct PanelRange {
@@ -1230,6 +1260,9 @@ pub struct ClothSimSession {
     vbd: VbdSolverState,
     self_hash: ClothSpatialHash,
     self_contacts: Vec<SelfContact>,
+    edge_contacts: Vec<EdgeContact>,
+    /// Global intersection analysis of the cloth, refreshed every frame.
+    untangle: Untangle,
     seam_welds: Vec<Vec<usize>>,
     tri_layer: Vec<u8>,
     avg_thickness: f32,
@@ -1261,7 +1294,15 @@ pub struct ClothSimSession {
     vert_thickness: Vec<f32>,
     /// Per vertex: the nearest triangle of a lower layer and of a higher layer, refreshed every
     /// frame.
-    layer_contacts: Vec<[Option<LayerContact>; 2]>,
+    layer_contacts: Vec<[Option<LayerContact>; 3]>,
+    /// Zone class of each vertex (`ZONE_*`).
+    vert_zone: Vec<u8>,
+    /// Area-weighted vertex normals, refreshed with the layer and zone contacts.
+    vert_normals: Vec<Vec3>,
+    /// Cloth lying the right way out over the body (zone contacts apply), same refresh.
+    vert_unfolded: Vec<bool>,
+    /// The scene has both sleeves and torso panels: zone contacts are on.
+    zone_peers: bool,
     /// How far each vertex can still move towards the body this substep, m (set by the body
     /// contact; layer contacts never push cloth further in than this).
     vert_room: Vec<f32>,
@@ -1618,29 +1659,32 @@ impl ClothSimSession {
         let avatar_mesh = avatar.build_render_mesh();
         let body_points = BodyPointGrid::build(&avatar_mesh, 0.02);
 
-        // Vertical anchors for isometric placement (style-split panels keep their relative height).
-        let mut torso_top = f64::NEG_INFINITY;
-        let mut skirt_top = f64::NEG_INFINITY;
-        for p in pieces.iter().filter(|p| p.visible) {
+        // Vertical anchors for isometric placement (style-split panels keep their relative
+        // height). Each garment layer is drafted in its own 2D frame (and may sit anywhere on
+        // the canvas), so each layer has its own anchors.
+        let mut tops: HashMap<u8, (f64, f64)> = HashMap::new();
+        for (pi, p) in pieces.iter().enumerate().filter(|(_, p)| p.visible) {
             let top = p
                 .seam_loop
                 .edges
                 .iter()
                 .map(|e| e.start.y)
                 .fold(f64::NEG_INFINITY, f64::max);
+            let e = tops
+                .entry(layers.get(pi).copied().unwrap_or(0))
+                .or_insert((f64::NEG_INFINITY, f64::NEG_INFINITY));
             match p.arrangement_zone {
-                ArrangementZone::FrontTorso | ArrangementZone::BackTorso => {
-                    torso_top = torso_top.max(top)
-                }
-                ArrangementZone::FrontSkirt | ArrangementZone::BackSkirt => {
-                    skirt_top = skirt_top.max(top)
-                }
+                ArrangementZone::FrontTorso | ArrangementZone::BackTorso => e.0 = e.0.max(top),
+                ArrangementZone::FrontSkirt | ArrangementZone::BackSkirt => e.1 = e.1.max(top),
                 _ => {}
             }
         }
-        let ctx = ArrangeCtx {
-            torso_top_mm: if torso_top.is_finite() { torso_top } else { 0.0 },
-            skirt_top_mm: if skirt_top.is_finite() { skirt_top } else { 0.0 },
+        let ctx_for = |layer: u8| {
+            let (t, k) = tops.get(&layer).copied().unwrap_or((0.0, 0.0));
+            ArrangeCtx {
+                torso_top_mm: if t.is_finite() { t } else { 0.0 },
+                skirt_top_mm: if k.is_finite() { k } else { 0.0 },
+            }
         };
 
         let mut slot_roles: Vec<String> = Vec::new();
@@ -1696,6 +1740,7 @@ impl ClothSimSession {
         order.sort_by_key(|&pi| layer_of(pi));
         let mut vert_layer: Vec<u8> = Vec::new();
         let mut vert_piece: Vec<u32> = Vec::new();
+        let mut vert_zone: Vec<u8> = Vec::new();
         let mut placed_zones: Vec<(ArrangementZone, usize, usize, u8)> = Vec::new();
         let mut shell = InnerShell { gap: LAYER_PLACE_GAP, ..Default::default() };
         let mut shell_layer: Option<u8> = None;
@@ -1769,13 +1814,21 @@ impl ClothSimSession {
                     place_sleeve_framed(&avatar, &own, &frame, zone, &shell, true)
                 } else if pm.darts_closed > 0 {
                     let closed = close_darts_for_placement(&pm);
-                    place_panel(&avatar, &closed, p, zone, side as f32, spawn_pair, &ctx, &shell, center_x)
+                    place_panel(&avatar, &closed, p, zone, side as f32, spawn_pair, &ctx_for(layer_of(pi)), &shell, center_x)
                 } else {
-                    place_panel(&avatar, &pm, p, zone, side as f32, spawn_pair, &ctx, &shell, center_x)
+                    place_panel(&avatar, &pm, p, zone, side as f32, spawn_pair, &ctx_for(layer_of(pi)), &shell, center_x)
                 };
                 positions.extend(placed);
                 vert_layer.resize(positions.len(), layer);
                 vert_piece.resize(positions.len(), pi as u32);
+                vert_zone.resize(
+                    positions.len(),
+                    match zone {
+                        ArrangementZone::FrontTorso | ArrangementZone::BackTorso => ZONE_TORSO,
+                        ArrangementZone::SleeveLeft | ArrangementZone::SleeveRight => ZONE_SLEEVE,
+                        _ => ZONE_OTHER,
+                    },
+                );
                 if positions.len() <= settled.len() {
                     // A lower layer that already draped: keep it where it settled.
                     let end = positions.len();
@@ -2422,7 +2475,10 @@ impl ClothSimSession {
         core.refresh_materials();
         let vbd = VbdSolverState::new(&core);
         let self_tris_init: Vec<[usize; 3]> = core.tris.iter().map(|t| t.v).collect();
-        let self_hash = ClothSpatialHash::new(vert_panel, self_vert_layer, &core.sew, &seam_welds, &self_tris_init);
+        let rest_m: Vec<[f32; 2]> = rest2d.iter().map(|q| [q.x as f32, q.y as f32]).collect();
+        let mut self_hash =
+            ClothSpatialHash::new(vert_panel, self_vert_layer, &core.sew, &seam_welds, &self_tris_init, &rest_m);
+        self_hash.set_zones(vert_zone.clone());
         let mut edge_root_counts: HashMap<(usize, usize), usize> = HashMap::new();
         for tri in triangles.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -2789,6 +2845,8 @@ impl ClothSimSession {
             vbd,
             self_hash,
             self_contacts: Vec::new(),
+            edge_contacts: Vec::new(),
+            untangle: Untangle::default(),
             seam_welds,
             tri_layer,
             avg_thickness,
@@ -2826,7 +2884,11 @@ impl ClothSimSession {
             vert_layer,
             vert_piece,
             vert_thickness: vec![0.001; n],
-            layer_contacts: vec![[None, None]; n],
+            layer_contacts: vec![[None, None, None]; n],
+            zone_peers: vert_zone.contains(&ZONE_TORSO) && vert_zone.contains(&ZONE_SLEEVE),
+            vert_zone,
+            vert_normals: vec![Vec3::ZERO; n],
+            vert_unfolded: vec![false; n],
             vert_room: vec![f32::INFINITY; n],
             sew_frames: SEW_FRAMES,
             dress: None,
@@ -3308,6 +3370,7 @@ impl ClothSimSession {
     }
 
     /// Returns `(avg_seam_gap_mm, max_seam_gap_mm)` over every sewing constraint.
+    /// DEBUG (investigation): (cut edges, regions, flip contacts) of the last analysis.
     pub fn seam_gap_stats_mm(&self) -> (f32, f32) {
         if self.core.sew.is_empty() {
             return (0.0, 0.0);
@@ -3365,8 +3428,20 @@ impl ClothSimSession {
             let gravity = Vec3::new(0.0, -9.81 * grav, 0.0);
             self.update_near_flags();
             let layered = self.layers.len() > 1;
+            let peer_contacts = layered || self.zone_peers;
+            let edge_contacts_on = self.options.enable_self_collision;
+            // Until the seams have met, zone contacts keep clear of the seams (they would hold
+            // a sleeve off the armhole it is being sewn to).
+            self.self_hash.zone_band = f < sew_frames;
+            let untangling = self.options.enable_self_collision;
+            if untangling && self.step_count % UNTANGLE_EVERY == 0 {
+                let tris: Vec<[usize; 3]> = self.core.tris.iter().map(|t| t.v).collect();
+                self.self_hash.untangle(&self.core.pos, &tris, &mut self.untangle);
+            } else if !untangling {
+                self.untangle.clear();
+            }
             // Contacts barely change between frames: refresh them every other frame.
-            if layered {
+            if peer_contacts {
                 self.find_layer_contacts();
             }
             let frame_start: Vec<Vec3> = self.core.pos.clone();
@@ -3385,7 +3460,12 @@ impl ClothSimSession {
             };
             let jitter_ramp = ((f - (sew_frames + settle_frames + 30.0)) / 25.0).clamp(0.0, 1.0);
             let self_tris: Vec<[usize; 3]> =
-                if self.options.enable_self_collision && f >= sew_frames {
+                // A garment collides with itself while it is sewn too (tubes closing through
+                // their neighbours is where most crossings start), except an outer layer, whose
+                // long gentle sewing around the inner one is better left free.
+                if self.options.enable_self_collision
+                    && (f >= sew_frames || !layered)
+                {
                 self.core.tris.iter().map(|t| t.v).collect()
             } else {
                 Vec::new()
@@ -3423,8 +3503,8 @@ impl ClothSimSession {
                         }
                     }
                     self.collide_vertices(true);
-                    if layered {
-                        self.solve_layer_contacts();
+                    if peer_contacts {
+                        self.solve_layer_contacts(true);
                     }
                     self.collide_body_points();
                     if !self_tris.is_empty() {
@@ -3438,16 +3518,11 @@ impl ClothSimSession {
                             &self.tri_layer,
                             self_thick,
                             layered,
+                            Some(&self.untangle),
+                            &self.vert_normals,
+                            &self.vert_unfolded,
                             &mut self.self_contacts,
                         );
-                        if layered {
-                            let lc = &self.layer_contacts;
-                            self.self_contacts.retain(|c| {
-                                [c.vert, c.tri[0], c.tri[1], c.tri[2]].iter().all(|&v| {
-                                    lc.get(v).map_or(true, |l| l.iter().all(Option::is_none))
-                                })
-                            });
-                        }
                         resolve_self_contacts(
                             &mut self.core.pos,
                             &mut self.core.prev,
@@ -3455,11 +3530,45 @@ impl ClothSimSession {
                             &self.self_contacts,
                             0.06,
                         );
+                        if edge_contacts_on && s % EDGE_DETECT_EVERY == 0 {
+                            self.self_hash.detect_edges(
+                                &self.core.pos,
+                                &self_tris,
+                                &self.tri_layer,
+                                self_thick,
+                                Some(&self.untangle),
+                                &self.vert_unfolded,
+                                // Elastic gathers are dense folds by design: edge contacts there
+                                // only make them jitter.
+                                &self.vert_elastic_band,
+                                &mut self.edge_contacts,
+                            );
+                        }
+                        if edge_contacts_on {
+                            resolve_edge_contacts(
+                                &mut self.core.pos,
+                                &mut self.core.prev,
+                                &self.core.inv_mass,
+                                &self.edge_contacts,
+                                self_thick,
+                            );
+                        }
+                    }
+                    if !self.untangle.flips.is_empty() {
+                        resolve_flips(
+                            &mut self.core.pos,
+                            &mut self.core.prev,
+                            &self.core.inv_mass,
+                            &self.self_hash,
+                            &self.vert_layer,
+                            &self.untangle.flips,
+                            self_thick,
+                        );
                     }
                     self.core.solve_sew_inelastic(max_pull * 0.5);
                     self.solve_seam_welds(f >= sew_frames, f >= sew_frames + 10.0);
-                    if layered {
-                        self.solve_layer_contacts();
+                    if peer_contacts {
+                        self.solve_layer_contacts(false);
                     }
                     if !self.drawstrings.is_empty() && f >= sew_frames {
                         for ds in &mut self.drawstrings {
@@ -3549,22 +3658,51 @@ impl ClothSimSession {
                             &self.tri_layer,
                             self_thick,
                             layered,
+                            Some(&self.untangle),
+                            &self.vert_normals,
+                            &self.vert_unfolded,
                             &mut self.self_contacts,
                         );
-                        if layered {
-                            let lc = &self.layer_contacts;
-                            self.self_contacts.retain(|c| {
-                                [c.vert, c.tri[0], c.tri[1], c.tri[2]].iter().all(|&v| {
-                                    lc.get(v).map_or(true, |l| l.iter().all(Option::is_none))
-                                })
-                            });
-                        }
                         resolve_self_contacts(
                             &mut self.core.pos,
                             &mut self.core.prev,
                             &self.core.inv_mass,
                             &self.self_contacts,
                             0.06,
+                        );
+                        if edge_contacts_on && s % EDGE_DETECT_EVERY == 0 {
+                            self.self_hash.detect_edges(
+                                &self.core.pos,
+                                &self_tris,
+                                &self.tri_layer,
+                                self_thick,
+                                Some(&self.untangle),
+                                &self.vert_unfolded,
+                                // Elastic gathers are dense folds by design: edge contacts there
+                                // only make them jitter.
+                                &self.vert_elastic_band,
+                                &mut self.edge_contacts,
+                            );
+                        }
+                        if edge_contacts_on {
+                            resolve_edge_contacts(
+                                &mut self.core.pos,
+                                &mut self.core.prev,
+                                &self.core.inv_mass,
+                                &self.edge_contacts,
+                                self_thick,
+                            );
+                        }
+                    }
+                    if !self.untangle.flips.is_empty() {
+                        resolve_flips(
+                            &mut self.core.pos,
+                            &mut self.core.prev,
+                            &self.core.inv_mass,
+                            &self.self_hash,
+                            &self.vert_layer,
+                            &self.untangle.flips,
+                            self_thick,
                         );
                     }
                     self.core.solve_sew(max_pull);
@@ -3581,14 +3719,14 @@ impl ClothSimSession {
                         }
                     }
                     self.collide_vertices(true);
-                    if layered {
-                        self.solve_layer_contacts();
+                    if peer_contacts {
+                        self.solve_layer_contacts(true);
                     }
                     self.collide_body_points();
                     self.core.solve_sew_inelastic(max_pull * 0.5);
                     self.solve_seam_welds(f >= sew_frames, f >= sew_frames + 10.0);
-                    if layered {
-                        self.solve_layer_contacts();
+                    if peer_contacts {
+                        self.solve_layer_contacts(false);
                     }
                     if !self.drawstrings.is_empty() && f >= sew_frames {
                         for ds in &mut self.drawstrings {
@@ -3646,8 +3784,13 @@ impl ClothSimSession {
                 speeds[((speeds.len() - 1) as f32 * 0.99) as usize]
             };
             self.advance_dressing();
+            // Every frame, as the app (one frame per call) does: the sync also refreshes the
+            // body contacts and the normals the solver reads, so `step(n)` must equal n calls of
+            // `step(1)` or tests would not simulate what the app runs. Display buffers only at
+            // the end.
+            self.sync_buffers(false);
         }
-        self.sync_diagnostic_buffers();
+        self.sync_buffers(true);
     }
 
     /// Smoothly damps sub-threshold constraint-fight micro-jitter once the garment has settled.
@@ -3855,6 +3998,7 @@ impl ClothSimSession {
         for n in &mut vn {
             *n = n.normalized();
         }
+        self.vert_normals.clone_from(&vn);
         // Flat grid: every triangle once, by its centre; cells of 50 mm searched +-1 cover any
         // triangle (up to ~20 mm across) within LAYER_SEARCH of a vertex.
         let hc = 0.05_f32;
@@ -3883,11 +4027,20 @@ impl ClothSimSession {
             cells.insert(keyed[i].0, (i as u32, j as u32));
             i = j;
         }
+        let zone_peers = self.zone_peers;
+        // Zone contacts only hold for cloth lying the right way out over the body: on a fold the
+        // cloth normal points back in, and "outside" by the normal is no longer outside.
+        let unfolded: Vec<bool> = (0..pos.len())
+            .map(|i| vn[i].dot(self.contacts[i].n) > ZONE_UNFOLDED)
+            .collect();
+        self.vert_unfolded.clone_from(&unfolded);
+        let zone_band = self.self_hash.zone_band;
         for v in 0..pos.len() {
             let lv = self.vert_layer[v];
+            let zv = self.vert_zone[v];
             let p = pos[v];
             let c = key(p);
-            let mut best: [(f32, Option<LayerContact>); 2] = [(f32::INFINITY, None); 2];
+            let mut best: [(f32, Option<LayerContact>); 3] = [(f32::INFINITY, None); 3];
             for x in c.0 - 1..=c.0 + 1 {
                 for y in c.1 - 1..=c.1 + 1 {
                     for z in c.2 - 1..=c.2 + 1 {
@@ -3895,30 +4048,61 @@ impl ClothSimSession {
                         for &(_, k) in &keyed[s0 as usize..s1 as usize] {
                             let t = &self.core.tris[k as usize];
                             let lt = self.vert_layer[t.v[0]];
-                            if lt == lv {
-                                continue;
-                            }
                             let stacked = vn[v].dot(tn[k as usize]) >= LAYER_MIN_ALIGN;
-                            let slot = if lt < lv { 0 } else { 1 };
+                            let peer = lt == lv;
+                            if peer {
+                                // Same layer: only a sleeve against a torso panel, facing it,
+                                // away from the seams that join them.
+                                let zt = self.vert_zone[t.v[0]];
+                                let flat = unfolded[v] && t.v.iter().all(|&w| unfolded[w]);
+                                if !zone_peers
+                                    || !zone_pair(zv, zt, vn[v].dot(tn[k as usize]), flat)
+                                    || (zone_band && self.self_hash.in_band(v) && t.v.iter().any(|&w| self.self_hash.in_band(w)))
+                                    || t.v.iter().any(|&w| self.self_hash.topo_near(v, w))
+                                {
+                                    continue;
+                                }
+                            }
+                            // A sleeve facing a torso panel of another garment also meets it
+                            // outside to outside (the inner sleeve against the outer side panel).
+                            let zt = self.vert_zone[t.v[0]];
+                            let cross_zone = !peer
+                                && zone_peers
+                                && !stacked
+                                && zone_pair(
+                                    zv,
+                                    zt,
+                                    vn[v].dot(tn[k as usize]),
+                                    unfolded[v] && t.v.iter().all(|&w| unfolded[w]),
+                                );
+                            let slot = if peer { 2 } else if lt < lv { 0 } else { 1 };
                             let Some((d, bary)) = project_on_triangle(p, pos[t.v[0]], pos[t.v[1]], pos[t.v[2]]) else {
                                 continue;
                             };
                             if d.abs() > LAYER_SEARCH || d.abs() >= best[slot].0 {
                                 continue;
                             }
-                            let side = if stacked {
+                            let side = if peer || cross_zone {
+                                1.0
+                            } else if stacked {
                                 if lt < lv { 1.0 } else { -1.0 }
                             } else if d.abs() > 0.0005 {
-                                d.signum()
+                                // Side by side: keep the side it is on, unless the intersection
+                                // analysis found it on the wrong one.
+                                if self.untangle.flips(v, k as usize, self.self_hash.vert_panel()[t.v[0]], &t.v) {
+                                    -d.signum()
+                                } else {
+                                    d.signum()
+                                }
                             } else {
                                 continue;
                             };
-                            best[slot] = (d.abs(), Some(LayerContact { tri: k, bary, side, stacked }));
+                            best[slot] = (d.abs(), Some(LayerContact { tri: k, bary, side, stacked, peer, zone: peer || cross_zone }));
                         }
                     }
                 }
             }
-            self.layer_contacts[v] = [best[0].1, best[1].1];
+            self.layer_contacts[v] = [best[0].1, best[1].1, best[2].1];
         }
     }
 
@@ -3938,10 +4122,15 @@ impl ClothSimSession {
 
     /// One-sided, mass-weighted, inelastic push between a vertex and the other layer's triangle,
     /// with Coulomb friction on their relative sliding. Frozen cloth (inverse mass 0) stays put.
-    fn solve_layer_contacts(&mut self) {
+    /// `with_zone`: also the zone contacts. They are left out of the pass that runs after the
+    /// seam welds, so the welds have the last word at seam junctions.
+    fn solve_layer_contacts(&mut self, with_zone: bool) {
         for v in 0..self.core.pos.len() {
             for c in self.layer_contacts[v] {
                 let Some(c) = c else { continue };
+                if c.zone && !with_zone {
+                    continue;
+                }
                 let Some((d, dir)) = self.layer_clearance(v, &c) else { continue };
                 let t = self.core.tris[c.tri as usize].v;
                 let gap = 0.5 * (self.vert_thickness[v] + self.vert_thickness[t[0]]) + LAYER_AIR_GAP;
@@ -3954,7 +4143,9 @@ impl ClothSimSession {
                 // inner garment drapes exactly as it would alone (no self-collision is needed to
                 // keep it from being shoved into hollows such as under the bust).
                 let tri_w = [inv[t[0]] * b[0], inv[t[1]] * b[1], inv[t[2]] * b[2]];
-                let (wv, wt) = if self.vert_layer[v] > self.vert_layer[t[0]] {
+                let (wv, wt) = if c.peer {
+                    (inv[v], tri_w)
+                } else if self.vert_layer[v] > self.vert_layer[t[0]] {
                     (inv[v], [0.0; 3])
                 } else {
                     (0.0, tri_w)
@@ -3966,7 +4157,10 @@ impl ClothSimSession {
                 // Cloth arriving from the correct side is stopped at once; cloth already on the
                 // wrong side (placement overlaps) is eased back out.
                 let push = if d >= 0.0 { gap - d } else { (gap - d).min(gap + LAYER_MAX_PUSH) };
-                let lambda = push / wsum;
+                // No vertex moves much more than the push itself (a lone free corner with a
+                // small barycentric weight would otherwise be thrown).
+                let wmax = wv.max(wt[0]).max(wt[1]).max(wt[2]);
+                let lambda = (push / wsum).min(1.5 * push / wmax.max(1e-12));
                 let dv = dir.scale(wv * lambda);
                 let p_new = self.core.pos[v].add(dv);
                 // Inelastic: no velocity into the other layer, at most a crawl away from it.
@@ -4012,6 +4206,35 @@ impl ClothSimSession {
                         .unwrap_or(false)
                 })
             })
+            .count()
+    }
+
+    /// Vertices more than 1 mm on the inner side of a sleeve or torso panel they face (a
+    /// sleeve passing into the body panel at the armpit, or the reverse).
+    pub fn zone_crossings(&mut self) -> usize {
+        if !self.zone_peers {
+            return 0;
+        }
+        self.find_layer_contacts();
+        (0..self.core.pos.len())
+            .filter(|&v| {
+                self.layer_contacts[v].iter().flatten().filter(|c| c.zone).any(|c| {
+                    self.layer_clearance(v, c)
+                        .map(|(d, _)| (-LAYER_MAX_DEPTH..-0.001).contains(&d))
+                        .unwrap_or(false)
+                })
+            })
+            .count()
+    }
+
+    /// Vertices taking part in a zone contact (a sleeve facing a torso panel within reach).
+    pub fn zone_contact_count(&mut self) -> usize {
+        if !self.zone_peers {
+            return 0;
+        }
+        self.find_layer_contacts();
+        (0..self.core.pos.len())
+            .filter(|&v| self.layer_contacts[v].iter().flatten().any(|c| c.zone))
             .count()
     }
 
@@ -4226,15 +4449,25 @@ impl ClothSimSession {
     /// Visual drape-quality metrics (poke-through, creases, self-intersections). Costs a few
     /// milliseconds, so call it on demand rather than every frame.
     pub fn drape_quality(&self) -> DrapeQuality {
+        // Thin features (the ears) are shorter than the probe: only cloth really inside the
+        // body counts.
+        let inside = |p: Vec3| self.avatar.eval_sdf(p).0 < 0.0;
         drape_quality(
             &self.flat_positions,
             &self.triangles,
             &self.avatar_mesh.positions,
             &self.avatar_mesh.normals,
+            &inside,
         )
     }
 
     fn sync_diagnostic_buffers(&mut self) {
+        self.sync_buffers(true);
+    }
+
+    /// Refreshes the flat positions and normals and the body contacts (solver inputs too) and,
+    /// with `full`, the strain, tension and render buffers (display only).
+    fn sync_buffers(&mut self, full: bool) {
         let n = self.core.pos.len();
         let mut norm_acc = vec![Vec3::ZERO; n];
         for tri in self.triangles.chunks_exact(3) {
@@ -4294,7 +4527,7 @@ impl ClothSimSession {
                 }
             }
         }
-        let strains = self.core.tri_strains();
+        let strains = if full { self.core.tri_strains() } else { Vec::new() };
         let mut strain_sum = vec![0.0_f32; n];
         let mut tension_sum = vec![0.0_f32; n];
         let mut cnt = vec![0u32; n];
@@ -4319,8 +4552,10 @@ impl ClothSimSession {
             self.flat_normals[i * 3 + 1] = nrm.y;
             self.flat_normals[i * 3 + 2] = nrm.z;
             let c = cnt[i].max(1) as f32;
-            self.flat_strain_pct[i] = strain_sum[i] / c;
-            self.flat_tension_kpa[i] = tension_sum[i] / c;
+            if full {
+                self.flat_strain_pct[i] = strain_sum[i] / c;
+                self.flat_tension_kpa[i] = tension_sum[i] / c;
+            }
             let clr = match self.avatar.eval_sdf_within(p, 0.085) {
                 Some((sdf, nn)) => {
                     let ct = &mut self.contacts[i];
@@ -4333,7 +4568,9 @@ impl ClothSimSession {
                 None => 0.085,
             };
             self.flat_clearance_mm[i] = (clr * 1000.0).max(0.0);
-
+            if !full {
+                continue;
+            }
             let half_t = 0.5 * self.vert_render_thick[i];
             let p_out = p.add(nrm.scale(half_t));
             let p_in = p.sub(nrm.scale(half_t));
@@ -4351,6 +4588,9 @@ impl ClothSimSession {
             self.render_tension[ii] = self.flat_tension_kpa[i];
             self.render_clearance[ii] = self.flat_clearance_mm[i];
             self.render_seam_mask[ii] = self.flat_seam_mask[i];
+        }
+        if !full {
+            return;
         }
         for (ei, &(a, b)) in self.open_boundary_edges.iter().enumerate() {
             let rv = |idx: usize| {
@@ -5260,4 +5500,26 @@ fn build_cross_seam_hinges(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod zone_rule_tests {
+    use super::*;
+
+    #[test]
+    fn test_zone_rule_only_holds_for_a_sleeve_facing_a_torso_panel_right_way_out() {
+        // Sleeve against torso, facing, unfolded: outside to outside.
+        assert!(zone_pair(ZONE_SLEEVE, ZONE_TORSO, -0.9, true));
+        assert!(zone_pair(ZONE_TORSO, ZONE_SLEEVE, -0.5, true));
+        // Not facing (stacked or crossing at an angle): no rule.
+        assert!(!zone_pair(ZONE_SLEEVE, ZONE_TORSO, 0.9, true));
+        assert!(!zone_pair(ZONE_SLEEVE, ZONE_TORSO, -0.1, true));
+        // Folded cloth: the normal no longer says where outside is.
+        assert!(!zone_pair(ZONE_SLEEVE, ZONE_TORSO, -0.9, false));
+        // Same zone, or a trim/hood (other): no rule.
+        assert!(!zone_pair(ZONE_SLEEVE, ZONE_SLEEVE, -0.9, true));
+        assert!(!zone_pair(ZONE_TORSO, ZONE_TORSO, -0.9, true));
+        assert!(!zone_pair(ZONE_OTHER, ZONE_TORSO, -0.9, true));
+        assert!(!zone_pair(ZONE_SLEEVE, ZONE_OTHER, -0.9, true));
+    }
 }

@@ -445,6 +445,7 @@ name = "modelist-sim3d"
 version = "0.2.0"
 dependencies = [
  "modelist-core",
+ "proptest",
  "serde",
  "serde_json",
  "spade",

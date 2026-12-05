@@ -681,6 +681,11 @@ fn place_flat(avatar: &ParametricAvatar, pm: &PanelMesh) -> Vec<Vec3> {
         .collect()
 }
 
+/// Backward lean of a hood at placement (fraction of its upward direction).
+const HOOD_LEAN: f32 = 0.1;
+/// A standing trim reaching further than this from its seam is a hood, m.
+const HOOD_MIN_REACH: f32 = 0.12;
+
 /// Seam anchor for trim placement: a trim vertex, where it must land, and the direction that
 /// leads away from the garment it is sewn to.
 pub(crate) struct TrimAnchor {
@@ -697,6 +702,14 @@ pub(crate) fn place_trim(pm: &PanelMesh, anchors: &[TrimAnchor]) -> Option<Vec<V
     }
     let mean_away_y: f32 =
         anchors.iter().map(|a| a.away.y).sum::<f32>() / anchors.len() as f32;
+    // How far the trim reaches from its seam (2D): a tall standing trim is a hood.
+    let reach_m = pm
+        .raw_2d_mm
+        .iter()
+        .map(|p| anchors.iter().map(|a| pm.raw_2d_mm[a.local_idx].dist(*p)).fold(f64::INFINITY, f64::min))
+        .fold(0.0, f64::max)
+        * 0.001;
+    let lean = if reach_m as f32 > HOOD_MIN_REACH { HOOD_LEAN } else { 0.0 };
     let mut smooth_targets = Vec::with_capacity(anchors.len());
     let mut smooth_aways = Vec::with_capacity(anchors.len());
     let inv_2s_t = 1.0 / (2.0 * 14.0 * 14.0);
@@ -722,7 +735,9 @@ pub(crate) fn place_trim(pm: &PanelMesh, anchors: &[TrimAnchor]) -> Option<Vec<V
         let t_sm = if wt_sum > 1e-6 { t_sum.scale(1.0 / wt_sum) } else { a.target };
         let mut aw_sm = if wa_sum > 1e-6 { aw_sum.scale(1.0 / wa_sum).normalized() } else { a.away.normalized() };
         if mean_away_y > 0.35 {
-            aw_sm = aw_sm.scale(0.30).add(Vec3::new(0.0, 0.70, 0.0)).normalized();
+            // A standing trim starts upright; a hood leans back a little so it falls behind the
+            // head rather than over the face.
+            aw_sm = aw_sm.scale(0.30).add(Vec3::new(0.0, 0.70, -lean)).normalized();
         }
         smooth_targets.push(t_sm);
         smooth_aways.push(aw_sm);

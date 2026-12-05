@@ -95,6 +95,7 @@ pub fn drape_quality(
     cloth_tris: &[u32],
     avatar_pos: &[f32],
     avatar_nrm: &[f32],
+    inside_body: &dyn Fn(Vec3) -> bool,
 ) -> DrapeQuality {
     let mut q = DrapeQuality::default();
     if cloth_tris.len() < 3 {
@@ -136,7 +137,7 @@ pub fn drape_quality(
                         let c = v3(cloth_pos, tri[2] as usize);
                         if let Some(s) = segment_triangle(p, inner, a, b, c) {
                             let depth = s * probe_depth;
-                            if depth > 0.0005 && depth > deepest {
+                            if depth > 0.0005 && depth > deepest && inside_body(p.add(inner.sub(p).scale(s))) {
                                 deepest = depth;
                             }
                         }
